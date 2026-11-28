@@ -52,3 +52,32 @@ EXPO_NO_TELEMETRY=1 EXPO_OFFLINE=1 EXPO_PUBLIC_BACKEND_URL=http://127.0.0.1:8303
 Full regression used a locally seeded disposable FastAPI and MongoDB instance on port 8303.
 
 Final full backend regression **710 passed, 0 failed, 1 skipped** in 130.49 seconds. The skip was unavailable external object storage at `backend/tests/backend_test.py:397`. Pytest reported 11 framework or dependency warnings. TypeScript, targeted ESLint and Expo web export passed after the frontend fix. Forward and reverse source patch checks passed.
+
+## Final evidence reconciliation verification
+
+| Check | Fresh result |
+| --- | --- |
+| Coupon checkout focus | 4 passed, 0 failed, 0 skipped |
+| Expanded coupon, pricing, webhook, refund, authorization and integration contracts | 77 passed, 0 failed, 0 skipped |
+| Restart and replay | 2 passed |
+| Frontend | TypeScript, targeted ESLint and Expo web export passed |
+| Patch | Forward dry-run and reverse Git check passed |
+
+The first focused run had 3 passes and 1 failure. The test found MongoDB bulk insert conflict handling returned HTTP 503 when the recorded COD approval already had a different payout claim. The fix uses two inserts in one transaction, maps the duplicate key to HTTP 409 and retains safe retry behavior. The first Expo export could not create `/home/agent/.expo`. The successful rerun used a disposable home directory. No native or external payment verification was attempted.
+
+Commands ran from the retained source at `/workspace/task4-source` with disposable MongoDB and fixture-only gateway settings. For full regression the FastAPI process ran on loopback port 8306, with preview fixture accounts seeded in `comein_disposable_coupon_final28_verify`.
+
+```bash
+source /tmp/task4-verification/test-env
+"$COMEIN_TEST_PY" -m pytest -q -n 0 --tb=short backend/tests/test_task9_coupon_checkout.py
+"$COMEIN_TEST_PY" -m pytest -q -n 0 --tb=short backend/tests/test_task9_*.py backend/tests/test_restaurant_pricing.py backend/tests/test_shared_system_integration_contract.py backend/tests/test_{grocery,restaurant}_capture_transaction_offline.py backend/tests/test_grocery_refund_local_integration.py backend/tests/test_restaurant_refund_webhook_transaction_offline.py backend/tests/test_payment_webhook_local_integration.py backend/tests/test_final_payment_transition_races.py
+"$COMEIN_TEST_PY" /workspace/come-in-current/evidence/task-9-final/coupon-funding-20261123/restart.py
+mapfile -t suites < <(rg --files backend/tests | rg '/(test_.*|backend_test)\.py$' | rg -v '(test_preview_runtime_e2e|test_batch_5task_runtime)\.py$' | sort)
+"$COMEIN_TEST_PY" -m pytest -q -n 0 -ra --tb=short backend/tests/test_preview_runtime_e2e.py backend/tests/test_batch_5task_runtime.py "${suites[@]}"
+cd frontend
+./node_modules/.bin/tsc --noEmit
+./node_modules/.bin/eslint 'app/restaurant/orders/[id].tsx'
+HOME=/tmp/coupon-final-expo-home CI=1 EXPO_PUBLIC_BACKEND_URL=http://127.0.0.1:8306 ./node_modules/.bin/expo export --platform web --output-dir /tmp/coupon-final-web
+```
+
+Final full backend regression completed with **710 passed, 0 failed, 1 skipped**, and 11 warnings in 125.59 seconds. The skip at `backend/tests/backend_test.py:397` reported unavailable external object storage.

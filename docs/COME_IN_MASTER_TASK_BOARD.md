@@ -91,3 +91,7 @@ After each meaningful work session: (1) update `COME_IN_LIVE_CHECKPOINT.md`; (2)
 This reconciliation performed no application test, source change, deployment, provider operation or Task 2 work. It fetched `origin/work` and verified local/remote equality at `0ecfbd08cc999d7106efbb0e28a6a9d3d56b114f` before documentation changes.
 
 **Exact next action:** wait for the owner to separately authorize Task 2. When authorized, first fetch and verify `origin/work`, then begin only the prepared canonical Task 2 scope.
+
+## Task 9 coupon checkpoint — 28 November 2026
+
+Coupon Tasks 1 and 4 are **IMPLEMENTED – EXTERNAL VALIDATION PENDING**. Tasks 2 and 5 are **PARTIALLY COMPLETED**, with linked unpaid gateway orders requiring reliable terminal evidence and COD payout remaining pending independent execution evidence. Tasks 3 and 6 retain **COMPLETED & VERIFIED**. See the [coupon policy register](../evidence/task-9-final/coupon-six-tasks-20261128/POLICY-REGISTER.md).

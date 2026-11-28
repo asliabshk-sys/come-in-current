@@ -8,3 +8,14 @@
 | COD cash and payout | Pending verified payout | Authorized cash collection and payout operator | Matching stored collection evidence, partial and aggregate cash caps, idempotent approval, independent coupon accounting | Obtain an authoritative payout rail or independent execution feed with order and payout references, amount, status and timestamp. Reconcile verified payout against approved amounts and original coupon terms before refund/restoration closure. |
 
 No live financial operations or external approvals were performed.
+
+## Final evidence intake checklist
+
+All items below remain pending. The campaign used disposable records and did not contact a payment or bank provider. Official CBIC and India Code requests failed before receiving an HTTP response in this environment.
+
+| Responsible party | Required evidence and next action |
+| --- | --- |
+| Qualified GST professional and invoice issuer | Review the supplier and platform legal entities, GSTINs, merchant and supply models, place of supply, discount timing and funder, taxable value and rounding. Assess CGST Act sections 15, 31 and 34 and applicable invoice rules. Confirm tax components, document numbering and correction or credit-note procedure. Record written conclusions against sample Restaurant receipts for platform, brand and mixed funding. The current output is a customer order receipt. |
+| Razorpay TEST administrator and payment operations | Configure secure TEST credentials in an isolated environment. Match TEST order ID, INR amount, verified capture ID, signed webhook and original local order. Capture delayed/duplicate event results. Obtain a documented terminal non-capturable signal for an unsuccessful linked order before implementing release on that basis. |
+| Sponsor representative and finance reviewer | Match identity, authority, brand and campaign version to signed authorization and funding terms. Reconcile redemptions less reversals with the campaign liability. Attach the invoice or agreed settlement reference and independently verify the bank/provider transaction, currency, amount, beneficiary and date. Record review without certifying payment on the basis of the claim alone. |
+| COD collection and payout operator | Match verified collection and original order, then match the approved refund to bank/provider execution evidence for recipient, amount, INR, completion timestamp and unique reference. Check cumulative amounts against verified collection and preserve tax/fee mismatch reviews. Apply restoration only after genuine payout evidence supports it. |

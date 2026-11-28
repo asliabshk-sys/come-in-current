@@ -1026,3 +1026,7 @@ Owner approved the six coupon tasks. The source now supports Restaurant coupon r
 ### 28 November 2026 — Four-task coupon continuation
 
 Owner continuation authorization for coupon Tasks 1, 2, 4 and 5 is recorded. Added Restaurant receipt facts, TEST capture reconciliation, brand representative consent and settlement evidence, and quantity-based and COD refund accounting. Genuine provider, GST, sponsor and payout evidence remains pending. Apply `patches/task9-final-four-coupon-workflows.patch` after the six-task patch. [Implementation](evidence/task-9-final/coupon-six-tasks-20261128/IMPLEMENTATION.md) · [External validation](evidence/task-9-final/coupon-six-tasks-20261128/EXTERNAL-VALIDATION.md)
+
+## Task 9 coupon evidence reconciliation — 28 November 2026
+
+Continued from `9cb6793b8a9a8ac7594708acdb27904dac0411ed` on `work`. Apply `patches/task9-coupon-evidence-reconciliation.patch` after the previous four-workstream patch. Restaurant receipts now report verified recorded refunds, Admin TEST reconciliation records its dispositions, sponsor settlement claims support recorded review and rejection, and COD approvals accept uniquely linked pending payout claims. See [implementation and recovery](evidence/task-9-final/coupon-six-tasks-20261128/IMPLEMENTATION.md), [executed tests](evidence/task-9-final/coupon-six-tasks-20261128/TESTS.md) and [external prerequisites](evidence/task-9-final/coupon-six-tasks-20261128/EXTERNAL-VALIDATION.md).

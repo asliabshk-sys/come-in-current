@@ -1,0 +1,295 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -4999,6 +4999,52 @@
+     return await _run_replacement_transaction(apply)
+
+
++class CouponBrandSettlementReviewIn(BaseModel):
++    evidence_reference: str = Field(pattern=r"^[A-Za-z0-9_-]{3,120}$")
++    status: Literal["under_review", "rejected"]
++    reason: str = Field(min_length=8, max_length=500)
++
++
++@api.post("/admin/financial/coupons/{code}/brand-settlement/review")
++async def review_coupon_brand_settlement(code: str, body: CouponBrandSettlementReviewIn,
++                                         user: dict = Depends(require_role("admin"))):
++    claim_id = f"coupon-brand-settlement-evidence:{body.evidence_reference}"
++    review_id = f"{claim_id}:review:{body.status}"
++
++    async def apply(session):
++        claim = await db.financial_audit.find_one({"_id": claim_id, "coupon_code": code}, session=session)
++        if not claim:
++            raise HTTPException(404, "Campaign settlement claim not found.")
++        campaign = await db.financial_policy_drafts.find_one(
++            {"_id": f"coupon:{code}", "activation.brand_id": claim["brand_id"]}, session=session)
++        if not campaign:
++            raise HTTPException(409, "Claim does not match the campaign's funding owner.")
++        prior = await db.financial_audit.find_one({"_id": review_id}, session=session)
++        if prior:
++            if prior["reason"] != body.reason:
++                raise HTTPException(409, "This review already has a recorded reason.")
++            return prior["result"]
++        rejected = await db.financial_audit.find_one({"_id": f"{claim_id}:review:rejected"}, session=session)
++        if rejected:
++            raise HTTPException(409, "A rejected claim cannot be reopened.")
++        # Serialize competing review writes on the existing campaign record.
++        updated = await db.financial_policy_drafts.update_one(
++            {"_id": campaign["_id"], "brand_pending_evidence_paise": {"$gte": claim["amount_paise"]}},
++            {"$inc": {"brand_settlement_review_version": 1,
++                      "brand_pending_evidence_paise": -claim["amount_paise"] if body.status == "rejected" else 0}},
++            session=session)
++        if updated.modified_count != 1:
++            raise HTTPException(409, "Claim balance requires reconciliation.")
++        result = {"status": body.status, "evidence_reference": body.evidence_reference,
++                  "amount_paise": claim["amount_paise"], "currency": "INR"}
++        await db.financial_audit.insert_one({"_id": review_id, "action": "coupon_brand_settlement_reviewed",
++            "claim_id": claim_id, "coupon_code": code, "brand_id": claim["brand_id"], "reason": body.reason,
++            "actor_id": user["id"], "created_at": now_utc(), "result": result}, session=session)
++        return result
++
++    return await _run_replacement_transaction(apply)
++
++
+ @api.post("/admin/financial/promotion-drafts/{draft_id}/activate-coupon")
+ async def activate_coupon(draft_id: str, body: CouponActivationIn, user: dict = Depends(require_role("admin"))):
+     return await _activate_coupon(draft_id, body, user, extended=True)
+@@ -5658,6 +5704,58 @@
+         return result
+
+     return await _run_replacement_transaction(apply)
++
++
++class CouponCodPayoutEvidenceIn(BaseModel):
++    reference: str = Field(pattern=r"^[A-Za-z0-9_-]{3,120}$")
++    amount_paise: int = Field(strict=True, gt=0)
++    currency: Literal["INR"]
++
++
++@api.post("/admin/financial/coupons/{channel}/{order_id}/cod-refund-review/{approval_reference}/payout-evidence")
++async def record_coupon_cod_payout_evidence(channel: Literal["grocery", "restaurant"], order_id: str,
++                                             approval_reference: str, body: CouponCodPayoutEvidenceIn,
++                                             user: dict = Depends(require_role("admin"))):
++    oid = _object_id_or_404(order_id, "Order")
++    approval_id = f"coupon-cod-refund:{channel}:{oid}:{approval_reference}"
++    reference_id = f"coupon-cod-payout-evidence:{body.reference}"
++
++    async def apply(session):
++        approval = await db.financial_audit.find_one({"_id": approval_id}, session=session)
++        if not approval:
++            raise HTTPException(404, "Approved COD refund not found.")
++        if approval["amount_paise"] != body.amount_paise:
++            raise HTTPException(409, "Payout claim amount must match the approved refund.")
++        prior = await db.financial_audit.find_one({"_id": reference_id}, session=session)
++        if prior:
++            if prior["approval_id"] != approval_id:
++                raise HTTPException(409, "Payout reference belongs to another refund.")
++            return prior["result"]
++        order = await _coupon_orders(channel).find_one({"_id": oid, "payment_method": "cod"}, session=session)
++        collection = await _verified_coupon_cod_collection(order, channel, session) if order else None
++        if not collection or str(collection["_id"]) != approval["collection_evidence_id"]:
++            raise HTTPException(409, "The approved collection evidence no longer matches.")
++        result = {"status": "pending_external_verification", "reference": body.reference,
++                  "amount_paise": body.amount_paise, "currency": body.currency,
++                  "coupon_restoration_status": "pending_verified_payout"}
++        await db.financial_audit.insert_one(
++            {"_id": f"{approval_id}:payout-claim", "action": "coupon_cod_payout_claim_linked",
++             "reference_id": reference_id, "created_at": now_utc()}, session=session)
++        await db.financial_audit.insert_one(
++            {"_id": reference_id, "action": "coupon_cod_payout_claim_recorded", "approval_id": approval_id,
++             "order_id": str(oid), "order_kind": channel, "actor_id": user["id"],
++             "created_at": now_utc(), "result": result}, session=session)
++        return result
++
++    try:
++        return await _run_replacement_transaction(apply)
++    except HTTPException as exc:
++        if not isinstance(exc.__cause__, DuplicateKeyError):
++            raise
++        prior = await db.financial_audit.find_one({"_id": reference_id, "approval_id": approval_id})
++        if prior:
++            return prior["result"]
++        raise HTTPException(409, "This refund or payout reference already has a claim.") from None
+
+
+ def _coupon_has_payment_evidence(order):
+@@ -8749,17 +8847,27 @@
+                      "original_paise": int(money(item["line_total"]) * 100),
+                      "discount_paise": coupon.get("item_discount_paise", {}).get(str(index), 0)}
+                     for index, item in enumerate(order["items"])]
+-    paid = None
++    paid = refunded = None
+     if order.get("payment_status") == "paid":
+         payment = await db.restaurant_payments.find_one({"order_id": str(oid), "customer_id": user["id"],
+             "status": "paid", "currency": "INR", "gateway_payment_id": {"$type": "string", "$ne": ""}})
+         if payment and money(payment["amount"]) == money(order["total"]):
+             paid = amount_to_paise(payment["amount"])
++            records = payment.get("provider_refunds")
++            if isinstance(records, dict) and order.get("refund_status") != "refund_reconciliation_required":
++                try:
++                    summary = summarize_provider_refunds(list(records.values()), paid)
++                    completed = summary["completed_paise"]
++                    if (completed > 0 and completed == order.get("refunded_amount_paise")
++                            and completed == payment.get("refunded_amount_paise")):
++                        refunded = completed
++                except ValueError:
++                    pass
+     elif order.get("payment_status") == "cash_collected" and await _verified_coupon_cod_collection(order, "restaurant"):
+         paid = amount_to_paise(order["total"])
+     return {"receipt_reference": f"coupon-receipt:{oid}", "document_type": "order_receipt",
+             "order_status": order["status"], "refund_status": order.get("refund_status"),
+-            "confirmed_paid_paise": paid, "delivery_fee_paise": int(money(order["delivery_fee"]) * 100),
++            "confirmed_paid_paise": paid, "confirmed_refunded_paise": refunded, "delivery_fee_paise": int(money(order["delivery_fee"]) * 100),
+             "lines": original, **order["coupon_invoice_breakdown"]}
+
+
+@@ -9561,32 +9669,46 @@
+
+ @api.post("/admin/financial/coupons/{channel}/{order_id}/reconcile-payment")
+ async def reconcile_coupon_payment(channel: Literal["grocery", "restaurant"], order_id: str,
+-                                   _: dict = Depends(require_role("admin"))):
++                                   user: dict = Depends(require_role("admin"))):
+     oid = _object_id_or_404(order_id, "Order")
+     orders = _coupon_orders(channel)
+     order = await orders.find_one({"_id": oid})
+     coupon = (order or {}).get("coupon_redemption") or {}
+     if not coupon:
+         raise HTTPException(404, "Coupon order not found.")
++    async def record(state, reason=None):
++        result = {"state": state}
++        if reason:
++            result["reason"] = reason
++        await db.financial_audit.insert_one({"action": "coupon_payment_reconciled",
++            "order_id": str(oid), "order_kind": channel, "actor_id": user["id"],
++            "result": result, "created_at": now_utc()})
++        return result
++
+     if coupon["state"] == "spent":
+-        return {"state": "verified_redeemed"}
++        return await record("verified_redeemed")
+     if coupon["state"] == "released":
+-        return {"state": "verified_released"}
++        return await record("verified_released")
+     payments = db.restaurant_payments if channel == "restaurant" else db.grocery_payments
+     payment = await payments.find_one({"order_id": str(oid), "customer_id": order["customer_id"],
+                                        "gateway": "razorpay", "currency": "INR"})
+     if not payment or not payment.get("gateway_order_id"):
+-        return {"state": "reconciliation_required", "reason": "gateway_intent_not_linked"}
+-    captures = await _read_coupon_gateway_captures(payment["gateway_order_id"], amount_to_paise(order["total"]))
++        return await record("reconciliation_required", "gateway_intent_not_linked")
++    try:
++        captures = await _read_coupon_gateway_captures(payment["gateway_order_id"], amount_to_paise(order["total"]))
++    except HTTPException:
++        await record("reconciliation_required", "provider_read_rejected")
++        raise
+     if not captures:
+         # A current lack of capture or a failed attempt is not a terminal order state.
+-        return {"state": "reconciliation_required", "reason": "no_terminal_provider_evidence"}
++        return await record("reconciliation_required", "no_terminal_provider_evidence")
+     if len(captures) != 1 or not _captured_payment_matches_order(payment, order, captures[0]):
++        await record("reconciliation_required", "capture_mismatch")
+         raise HTTPException(409, "Captured payment evidence does not match the order. The reservation remains held.")
+     commit = _commit_restaurant_capture if channel == "restaurant" else _mark_grocery_paid
+     fresh = await commit(oid, payment, captures[0]["id"], "TEST provider capture reconciled")
+-    return {"state": "verified_redeemed" if fresh and fresh["coupon_redemption"]["state"] == "spent"
+-            else "reconciliation_required"}
++    return await record("verified_redeemed" if fresh and fresh["coupon_redemption"]["state"] == "spent"
++                        else "reconciliation_required")
+
+
+ async def _mark_restaurant_payment_failed(payment_id, order_oid) -> None:
+--- a/backend/tests/test_task9_coupon_checkout.py
++++ b/backend/tests/test_task9_coupon_checkout.py
+@@ -440,6 +440,15 @@
+                 assert (await post(cod_review, {**case, "reference": "fixture-second", "amount_paise": 6900}, "admin")).json()["approved_total_paise"] == 10900
+                 assert (await post(cod_review, {**case, "reference": "fixture-third", "amount_paise": 1}, "admin")).status_code == 409
+                 assert await db.financial_audit.count_documents({"action": "coupon_cod_refund_review_approved"}) == 2
++                payout = cod_review + "/fixture-first/payout-evidence"
++                payout_claim = {"reference": "fixture-payout", "amount_paise": 4000, "currency": "INR"}
++                assert (await post(payout, payout_claim, "first")).status_code == 403
++                assert (await post(payout, {**payout_claim, "currency": "USD"}, "admin")).status_code == 422
++                assert (await post(payout, {**payout_claim, "amount_paise": 3999}, "admin")).status_code == 409
++                payouts = await asyncio.gather(*(post(payout, payout_claim, "admin") for _ in range(2)))
++                assert all(r.status_code == 200 and r.json()["status"] == "pending_external_verification" for r in payouts)
++                assert (await post(payout, {**payout_claim, "reference": "other-payout"}, "admin")).status_code == 409
++                assert await db.financial_audit.count_documents({"action": "coupon_cod_payout_claim_recorded"}) == 1
+
+                 await db.orders.update_one({"_id": ObjectId(cod_id)}, {"$set": {"payment_status": "cod_pending"},
+                     "$unset": {"cash_collection_confirmed_at": "", "cash_collection_confirmed_by": ""}})
+@@ -512,6 +521,16 @@
+                 assert all(r.status_code == 200 and r.json()["claimed_evidence_paise"] == 500
+                            and r.json()["verified_settled_paise"] == 0 for r in claims)
+                 assert (await post(settlement, {**proof, "amount_paise": 501}, "admin")).status_code == 409
++                review = { "evidence_reference": proof["evidence_reference"], "status": "under_review",
++                           "reason": "Fixture evidence review" }
++                assert (await post(settlement + "/review", review, "first")).status_code == 403
++                assert (await post(settlement + "/review", {**review, "status": "verified"}, "admin")).status_code == 422
++                assert (await post(settlement + "/review", review, "admin")).json()["status"] == "under_review"
++                rejected = {**review, "status": "rejected"}
++                replays = await asyncio.gather(*(post(settlement + "/review", rejected, "admin") for _ in range(2)))
++                assert all(r.status_code == 200 and r.json()["status"] == "rejected" for r in replays)
++                assert (await post(settlement, {"evidence_reference": "fixture-replacement-proof",
++                                              "amount_paise": 2000}, "admin")).status_code == 200
+
+
+                 _, fixed_path, fixed_body = await activate_new("RESTFIXED", {
+@@ -543,6 +562,15 @@
+                 assert rest_paid["coupon_redemption"]["state"] == "spent"
+                 paid_receipt = (await http.get(f"/api/restaurant/orders/{rest_oid}/coupon-receipt", headers=auth["second"])).json()
+                 assert paid_receipt["confirmed_paid_paise"] == round(rest_pending["total"] * 100)
++                assert paid_receipt["confirmed_refunded_paise"] is None
++                await db.restaurant_orders.update_one({"_id": rest_oid}, {"$set": {"status": "cancelled"}})
++                await server._apply_restaurant_refund_webhook_transactionally(
++                    rest_payment["_id"], rest_oid, "refund-fixture", 1234, "processed")
++                refunded_receipt = (await http.get(f"/api/restaurant/orders/{rest_oid}/coupon-receipt",
++                                                   headers=auth["second"])).json()
++                assert refunded_receipt["confirmed_refunded_paise"] == 1234
++                assert refunded_receipt["lines"] == paid_receipt["lines"]
++                assert refunded_receipt["receipt_reference"] == paid_receipt["receipt_reference"]
+
+                 await server._mark_restaurant_payment_failed(rest_payment["_id"], rest_oid)
+                 assert (await db.restaurant_orders.find_one({"_id": rest_oid}))["payment_status"] == "paid"
+@@ -609,6 +637,9 @@
+                     assert (await post(reconcile, {}, "admin")).json()["state"] == "reconciliation_required"
+                     observed.append({**fixture_capture, "amount": 1})
+                     assert (await post(reconcile, {}, "admin")).status_code == 409
++                    for mismatch in ({"currency": "USD"}, {"order_id": "order_other"}):
++                        observed[:] = [{**fixture_capture, **mismatch}]
++                        assert (await post(reconcile, {}, "admin")).status_code == 409
+                     observed[:] = [fixture_capture]
+                     captured = await asyncio.gather(*(post(reconcile, {}, "admin") for _ in range(2)))
+                     assert all(r.status_code == 200 and r.json()["state"] == "verified_redeemed" for r in captured)
+--- a/frontend/app/restaurant/orders/[id].tsx
++++ b/frontend/app/restaurant/orders/[id].tsx
+@@ -7,9 +7,9 @@
+ import { RestaurantPage, rs } from '@/src/restaurant/RestaurantPage';
+ import { restaurantTheme as t } from '@/src/restaurant/theme';
+ type Order=Omit<ReplacementOrder, 'items'>&{id:string;ref:string;restaurant_id:string;restaurant_name:string;status:string;payment_status:string;payment_method?:string;refund_status?:string;total:number;created_at:string;items:any[];coupon_invoice_breakdown?: { eligible_item_paise: number; discount_paise: number; funding_paise: Record<string, number>; taxable_value: number; tax: number; total: number };status_history:any[];delivery_address:string;fulfillment:string};
+-function CouponReceiptFacts({ orderId, paymentStatus }: { orderId: string; paymentStatus: string }) {
++function CouponReceiptFacts({ orderId, paymentStatus, refundStatus }: { orderId: string; paymentStatus: string; refundStatus?: string }) {
+   const [receipt, setReceipt] = useState<{
+-    receipt_reference: string; confirmed_paid_paise: number | null; delivery_fee_paise: number;
++    receipt_reference: string; confirmed_paid_paise: number | null; delivery_fee_paise: number; confirmed_refunded_paise?: number | null;
+     lines: { index: number; name: string; quantity: number; original_paise: number; discount_paise: number; tax_paise?: number }[];
+   } | null>(null);
+   useEffect(() => {
+@@ -17,17 +17,18 @@
+     api.get<NonNullable<typeof receipt>>(`/restaurant/orders/${encodeURIComponent(orderId)}/coupon-receipt`)
+       .then(value => { if (active) setReceipt(value); }).catch(() => {});
+     return () => { active = false; };
+-  }, [orderId, paymentStatus]);
++  }, [orderId, paymentStatus, refundStatus]);
+   if (!receipt) return null;
+   return <>
+     <Text style={rs.muted}>Order receipt {receipt.receipt_reference}</Text>
+     {receipt.lines.map(line => <Text key={line.index} style={rs.muted}>{line.quantity} × {line.name} · ₹{(line.original_paise / 100).toFixed(2)} · Coupon ₹{(line.discount_paise / 100).toFixed(2)}{line.tax_paise === undefined ? "" : ` · Tax ₹${(line.tax_paise / 100).toFixed(2)}`}</Text>)}
+     <Text style={rs.muted}>Delivery ₹{(receipt.delivery_fee_paise / 100).toFixed(2)} · Amount paid {receipt.confirmed_paid_paise === null ? "unconfirmed" : `₹${(receipt.confirmed_paid_paise / 100).toFixed(2)}`}</Text>
++    {receipt.confirmed_refunded_paise != null && <Text style={rs.muted}>Confirmed refund ₹{(receipt.confirmed_refunded_paise / 100).toFixed(2)}</Text>}
+   </>;
+ }
+ export default function RestaurantOrderDetail(){const {id}=useLocalSearchParams<{id:string}>();const router=useRouter();const [order,setOrder]=useState<Order|null>(null);const [loading,setLoading]=useState(true);const [message,setMessage]=useState('');const [rating,setRating]=useState(5);const [comment,setComment]=useState('');const load=useCallback(()=>{setLoading(true);return api.get<Order[]>('/restaurant/orders/mine').then(rows=>setOrder(rows.find(o=>o.id===id)||null)).catch((e:any)=>setMessage(e?.message||'Sign in to view this order.')).finally(()=>setLoading(false))},[id]);useFocusEffect(useCallback(()=>{load()},[load]));async function cancel(){try{const updated=await api.post<Order>(`/restaurant/orders/${id}/cancel`,{});setOrder(updated);setMessage('Cancellation saved.')}catch(e:any){setMessage(e?.message||'This order can no longer be cancelled online.')}}async function review(){if(!order)return;try{const r=await api.post(`/restaurants/${order.restaurant_id}/reviews`,{rating,comment});setMessage(`Review saved. Updated restaurant rating: ${(r as any).rating}`)}catch(e:any){setMessage(e?.message||'Review could not be saved. Only delivered orders can be reviewed.')}}return <RestaurantPage title="Order tracking" subtitle="Persistent order status · no GPS tracking is available unless a delivery provider is connected">{loading?<ActivityIndicator color={t.primary}/>:!order?<Text style={rs.muted}>Order not found for this account.</Text>:<><View style={rs.card}><Text style={rs.heading}>{order.ref}</Text><Text style={{color:t.primary,fontWeight:'900'}}>{order.status.replaceAll('_',' ')}</Text><Text style={rs.muted}>{order.restaurant_name} · ₹{order.total}</Text><Text style={rs.muted}>Payment: {order.payment_status}{order.refund_status?` · Refund: ${order.refund_status}`:''}</Text>{order.coupon_invoice_breakdown ? <View style={rs.card}>
+   <Text style={rs.heading}>Coupon receipt breakdown</Text>
+-  <CouponReceiptFacts orderId={order.id} paymentStatus={order.payment_status} />
++  <CouponReceiptFacts orderId={order.id} paymentStatus={order.payment_status} refundStatus={order.refund_status} />
+   <Text style={rs.muted}>Eligible items ₹{(order.coupon_invoice_breakdown.eligible_item_paise / 100).toFixed(2)} · Item discount −₹{(order.coupon_invoice_breakdown.discount_paise / 100).toFixed(2)}</Text>
+   <Text style={rs.muted}>{Object.entries(order.coupon_invoice_breakdown.funding_paise).map(([source, amount]) => `${source === "advertiser" ? "Brand" : source === "seller" ? "Shop" : "COME-IN"} ₹${(amount / 100).toFixed(2)}`).join(" · ")}</Text>
+   <Text style={rs.muted}>Taxable value ₹{order.coupon_invoice_breakdown.taxable_value.toFixed(2)} · Tax ₹{order.coupon_invoice_breakdown.tax.toFixed(2)} · Total ₹{order.coupon_invoice_breakdown.total.toFixed(2)}</Text>

@@ -45,3 +45,18 @@ The clean local and remote baseline was `25f901aec05e791cab65d57f1956a2bc10b8d96
 The patch adds optional snapshots to existing orders, consent and pending-evidence fields to existing promotion documents, and audit entries with deterministic IDs. It uses the existing MongoDB primary-key uniqueness and transactions. No new index, collection, destructive migration, or rewrite of historical records was needed. Authorization checks preserve existing Admin, customer and seller roles. Requests never accept caller-provided capture success. Brand and COD monetary claims remain distinct from externally verified payment. New Admin actions and representative consent are available in the existing UI.
 
 Before deploying an earlier binary, pause new activity for affected campaigns and reconcile open payment holds and pending approvals. Preserve original receipts, brand consents, funding and COD evidence. Keep the new code active for orders with partial-quantity reversals until their refund workflow closes, because older code does not understand quantity allocation history. Do not reissue a receipt, replay a payout, delete evidence or modify historic balances during rollback.
+
+## Final continuation from `9cb6793b8a9a8ac7594708acdb27904dac0411ed`
+
+The source patch is [task9-coupon-evidence-reconciliation.patch](../../../patches/task9-coupon-evidence-reconciliation.patch), applied after the previous four-workstream patch.
+
+| Workstream | Change |
+| --- | --- |
+| Restaurant receipt | Existing customer-scoped receipt adds `confirmed_refunded_paise`. Processed provider records must reconcile to both payment and order totals within captured cash. The app displays a confirmed refund when available, alongside the original receipt reference and snapshots. |
+| Online reservation | Existing Admin TEST reconciliation appends actor, timestamp and result to `financial_audit`. Errors preserve the hold, including mismatched amount, currency and provider order. A failed payment attempt can still be followed by capture of the same gateway order, so an unresolved provider intent stays in reconciliation. |
+| Brand settlement | Admin POST `/admin/financial/coupons/{code}/brand-settlement/review` records `under_review` or `rejected` with a reason and campaign/brand linkage. Rejection atomically decrements the pending claim total exactly once. Original evidence remains auditable. |
+| COD refund | Admin POST `/admin/financial/coupons/{channel}/{order_id}/cod-refund-review/{approval_reference}/payout-evidence` records an INR claim against the exact approved amount and linked collection evidence. A transaction records the approval link and globally unique reference using existing MongoDB document IDs. The response remains `pending_external_verification` with coupon restoration pending. |
+
+The change reuses `financial_policy_drafts` and `financial_audit`. Review version and evidence fields are additive. Existing MongoDB primary keys enforce claim identity and approval uniqueness. No backfill, new collection or index is required. Under a software rollback, keep the financial audit records and campaign counters. Revert this patch before rebuilding and redeploying the prior source. An operator should reconcile recorded claims before retrying reviews. Preserve existing receipt snapshots, funder allocations, tax rules and all historical totals.
+
+Local checks use a disposable MongoDB replica set and synthetic payment events. Scope still awaiting genuine evidence is listed in [EXTERNAL-VALIDATION.md](EXTERNAL-VALIDATION.md).
