@@ -13,3 +13,7 @@ The clean local and remote `work` branch started at `49633675ee0c3b19d625becc7e2
 | T9-42 paid, partial and late cancellation | Existing coupon reconciliation surfaces refund evidence. No automatic release or customer reuse follows a paid or partial refund. | BLOCKED — OWNER DECISION. Approve allocation, terminal states, returned value and refund evidence before implementing any reversal. |
 
 See [approval handoff](OWNER-DECISIONS.md) and [test evidence](TESTS.md).
+
+## Global discount base
+
+**GLOBAL COUPON DISCOUNT BASE POLICY — OWNER APPROVED**, 28 November 2026. The item-only calculation is verified for the enabled Grocery COD and cash pickup/at-shop flow, using the same server quote and confirmation code. Fixed and percentage discounts cannot exceed eligible items or the campaign maximum. The existing minimum positive cash payable remains a separate restriction that can only reduce the discount. Non-item values carry forward unchanged. Tax and commission isolation are verified with deterministic component fixtures. They do not establish a tax policy for channels without coupon redemption. No separate POS or assisted-order coupon consumer was found. [Approval](OWNER-DECISIONS.md)

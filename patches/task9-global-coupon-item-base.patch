@@ -1,0 +1,147 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -4962,6 +4962,16 @@
+     return await _run_replacement_transaction(apply)
+
+
++def _coupon_item_discount_paise(campaign: dict, eligible_item_paise: int) -> int:
++    """Calculate a benefit using item value alone, before any payment minimum."""
++    if eligible_item_paise <= 0 or eligible_item_paise < campaign["min_order_paise"]:
++        raise HTTPException(409, "Eligible items do not meet the coupon minimum")
++    offered = campaign["fixed_discount_paise"] if campaign["discount_model"] == "fixed" else (
++        eligible_item_paise * campaign["discount_basis_points"] // 10000
++    )
++    return min(offered, eligible_item_paise, campaign["max_benefit_paise"])
++
++
+ async def _grocery_coupon_terms(code, user, lines, shop_id, totals, *, session=None):
+     if not user or user.get("role") != "customer":
+         raise HTTPException(403, "Sign in as a customer to apply a coupon")
+@@ -4979,13 +4989,10 @@
+                   if (not campaign["product_ids"] or line["product_id"] in campaign["product_ids"])
+                   and (not campaign["category_ids"] or line.get("category_id") in campaign["category_ids"])), Decimal("0"))
+     eligible_paise = int(amount * 100)
+-    if not eligible_paise or eligible_paise < campaign["min_order_paise"]:
+-        raise HTTPException(409, "Eligible items do not meet the coupon minimum")
+-    offered = campaign["fixed_discount_paise"] if campaign["discount_model"] == "fixed" else (
+-        eligible_paise * campaign["discount_basis_points"] // 10000
+-    )
+-    # The current cash workflow cannot accept a zero-payable order.
+-    discount = min(offered, eligible_paise, campaign["max_benefit_paise"], int(money(totals["total"]) * 100) - 1)
++    discount = _coupon_item_discount_paise(campaign, eligible_paise)
++    # Preserve the existing one-paise cash payment minimum. This can only
++    # reduce the item benefit and never makes non-item charges eligible.
++    discount = min(discount, int(money(totals["total"]) * 100) - 1)
+     spent = count = 0
+     async for row in db.orders.find({"customer_id": user["id"], "coupon_redemption.code": code,
+                                      "coupon_redemption.state": "spent"}, {"coupon_redemption.discount_paise": 1}, session=session):
+@@ -5001,8 +5008,15 @@
+
+ def _apply_grocery_coupon(totals, coupon):
+     if coupon:
++        subtotal = money(totals["subtotal"])
++        discount = Decimal(coupon["discount_paise"]) / 100
++        if not 0 < discount <= subtotal:
++            raise HTTPException(409, "Coupon exceeds the order item value")
++        # Carry forward the existing payable charges and separately approved
++        # adjustments. Their underlying pricing, tax and settlement rules stay upstream.
++        other_payable_components = money(totals["total"]) - subtotal
+         totals["coupon"] = coupon
+-        totals["total"] = float(money(totals["total"]) - Decimal(coupon["discount_paise"]) / 100)
++        totals["total"] = float(subtotal - discount + other_payable_components)
+
+
+ async def _record_grocery_coupon_event(session, order, coupon, action, *, actor_id=None):
+--- a/backend/tests/test_task9_coupon_checkout.py
++++ b/backend/tests/test_task9_coupon_checkout.py
+@@ -4,6 +4,31 @@
+ from uuid import uuid4
+
+ import pytest
++
++
++@pytest.mark.parametrize(("model", "value", "expected"), [
++    ("percentage", {"discount_basis_points": 5000}, 5000),
++    ("fixed", {"fixed_discount_paise": 15000}, 10000),
++])
++def test_global_coupon_item_base_preserves_other_components(model, value, expected):
++    import server
++    from fastapi import HTTPException
++
++    campaign = {"discount_model": model, "min_order_paise": 0, "max_benefit_paise": 20000, **value}
++    discount = server._coupon_item_discount_paise(campaign, 10000)
++    assert discount == expected
++    # Synthetic example with ₹100 eligible and ₹25 ineligible, ₹29 delivery,
++    # ₹10 tax and ₹10 customer-payable fee. Seller commission is separate.
++    totals = {"subtotal": 125, "delivery_fee": 29, "tax": 10, "customer_fee": 10,
++              "seller_commission": 15, "total": 174}
++    server._apply_grocery_coupon(totals, {"discount_paise": discount})
++    assert totals["total"] == 174 - expected / 100
++    assert {key: totals[key] for key in ("subtotal", "delivery_fee", "tax", "customer_fee", "seller_commission")} == {
++        "subtotal": 125, "delivery_fee": 29, "tax": 10, "customer_fee": 10, "seller_commission": 15,
++    }
++    with pytest.raises(HTTPException) as invalid:
++        server._apply_grocery_coupon(totals, {"discount_paise": 12501})
++    assert invalid.value.status_code == 409
+
+
+ def test_grocery_coupon_budget_and_cancellation_are_atomic(monkeypatch):
+@@ -244,6 +269,22 @@
+                 assert result.json()["coupon"]["discount_paise"] == 2000  # capped below 25% of the item value
+                 cart = items(0) + items(1)
+                 assert (await percent(cart)).json()["coupon"]["discount_paise"] == 2000
++                half_draft = await post("/admin/financial/promotion-drafts", {
++                    **draft, "name": "50 percent item-only", "discount_model": "percentage", "fixed_discount_paise": None,
++                    "discount_basis_points": 5000, "budget_paise": 20000, "customer_budget_paise": 10000,
++                    "max_benefit_paise": 10000, "product_ids": [str(products[0])],
++                }, "admin")
++                half_path = f"/admin/financial/promotion-drafts/{half_draft.json()['id']}/activate-grocery-coupon"
++                assert (await post(half_path, {**activation, "code": "HALFITEM"}, "admin")).status_code == 200
++                half = await post("/grocery/quotes", {
++                    "items": items(0), "coupon_code": "HALFITEM", "coupon_discount": 999, "total": 1, "delivery_fee": 0,
++                }, "first")
++                assert half.json()["coupon"]["discount_paise"] == 5000
++                assert half.json()["delivery_fee"] == 29 and half.json()["total"] == 79
++                half_mixed = await post("/grocery/quotes", {"items": cart, "coupon_code": "HALFITEM"}, "first")
++                assert half_mixed.json()["subtotal"] == 200
++                assert half_mixed.json()["coupon"]["discount_paise"] == 5000
++
+                 payload = {"items": [{"product_id": str(products[0]), "qty": 1, "name": "Item", "unit": "pack",
+                                       "price": 1, "shop_id": str(shop)}], "delivery_address": "Fixture address",
+                            "idempotency_key": "fixture-coupon-percent", "quote_token": result.json()["quote_token"]}
+@@ -288,6 +329,24 @@
+                                                                     "coupon_discount": 99}, "first")
+                 assert plain.status_code == 200 and injected.json() == plain.json()
+                 assert plain.json()["total"] == 125
++
++                await db.shops.update_one({"_id": shop}, {
++                    "$set": {"pickup_available": True}, "$addToSet": {"payment_methods": "cash_shop"},
++                })
++                pickup = await post("/grocery/quotes", {
++                    "items": items(0), "fulfillment": "pickup", "coupon_code": "HALFITEM",
++                }, "second")
++                assert pickup.status_code == 200
++                assert pickup.json()["total"] == 50 and pickup.json()["delivery_fee"] == 0
++                placed_pickup = await post("/orders", {
++                    **payload, "fulfillment": "pickup", "payment_method": "cash_shop",
++                    "quote_token": pickup.json()["quote_token"], "idempotency_key": "item-base-pickup-fixture",
++                    "subtotal": 1, "delivery_fee": 99, "coupon_discount": 100, "total": 1,
++                }, "second")
++                assert placed_pickup.status_code == 200, placed_pickup.text
++                assert placed_pickup.json()["total"] == 50
++                assert placed_pickup.json()["coupon_redemption"]["discount_paise"] == 5000
++
+         finally:
+             await client.drop_database(db.name)
+             client.close()
+--- a/frontend/app/checkout.tsx
++++ b/frontend/app/checkout.tsx
+@@ -296,7 +296,7 @@
+           ))}
+           <View style={styles.billLine}><Text style={styles.billName}>Items subtotal</Text><Text style={styles.billValue}>₹{quote?.subtotal ?? subtotal}</Text></View>
+           <View style={styles.billLine}><Text style={styles.billName}>{fulfillment === "pickup" ? "Pickup" : "Delivery"}</Text><Text style={styles.billValue}>{fulfillment === "pickup" ? "At shop" : (quote?.delivery_fee ?? deliveryFee) === 0 ? "FREE" : `₹${quote?.delivery_fee ?? deliveryFee}`}</Text></View>
+-          {quote?.coupon ? <View><View style={styles.billLine}><Text style={styles.billName}>{quote.coupon.code} · funded by {quote.coupon.funded_by}</Text><Text style={styles.billValue}>−₹{(quote.coupon.discount_paise / 100).toFixed(2)}</Text></View><Text style={styles.billName}>{quote.coupon.terms}</Text><Text style={styles.billName}>{quote.coupon.cancellation_terms}</Text></View> : null}
++          {quote?.coupon ? <View><View style={styles.billLine}><Text style={styles.billName}>Item discount · {quote.coupon.code} · funded by {quote.coupon.funded_by}</Text><Text style={styles.billValue}>−₹{(quote.coupon.discount_paise / 100).toFixed(2)}</Text></View><Text style={styles.billName}>{quote.coupon.terms}</Text><Text style={styles.billName}>{quote.coupon.cancellation_terms}</Text></View> : null}
+           {Number(quote?.reward_discount || 0) > 0 ? <View style={styles.billLine}><Text style={styles.billName}>Referral rewards</Text><Text style={styles.billValue}>−₹{Number(quote?.reward_discount || 0).toFixed(2)}</Text></View> : null}
+           <View style={styles.divider} />
+           <View style={styles.billLine}><Text style={[styles.billName, { fontWeight: "800", color: colors.onSurface }]}>To pay</Text><Text style={[styles.billValue, { fontWeight: "800", fontSize: 16 }]}>₹{quote?.total ?? total}</Text></View>

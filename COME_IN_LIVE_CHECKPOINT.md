@@ -1012,3 +1012,7 @@ T9-12 remains **FULLY IMPLEMENTED AND VERIFIED** for Grocery and Restaurant. The
 ### 28 November 2026 — Task 9 approved coupon scope
 
 Approved Grocery cash coupons now have audited draft revisions, explicit receipt funding attribution, reconciliation checks and Admin exhaustion notices. Coupon status remains **PARTIALLY VERIFIED** across all channels because Restaurant, online redemption, additional funders and paid/partial reversal terms await specific approval. Apply `patches/task9-coupon-approved-scope-completion.patch` after the existing Task 9 patch series. [Implementation](evidence/task-9-final/coupon-completion-20261128/IMPLEMENTATION.md) · [Policies](evidence/task-9-final/coupon-completion-20261128/POLICY-REGISTER.md) · [Tests](evidence/task-9-final/coupon-completion-20261128/TESTS.md)
+
+### 28 November 2026 — Global coupon discount base
+
+Owner approved **GLOBAL COUPON DISCOUNT BASE POLICY** on 28 November 2026. Item-only calculations were verified for the existing Grocery cash path. Existing funding and channel restrictions remain. Apply `patches/task9-global-coupon-item-base.patch` after the approved coupon scope patch. [Implementation](evidence/task-9-final/coupon-completion-20261128/IMPLEMENTATION.md) · [Approval](evidence/task-9-final/coupon-completion-20261128/OWNER-DECISIONS.md) · [Tests](evidence/task-9-final/coupon-completion-20261128/TESTS.md)

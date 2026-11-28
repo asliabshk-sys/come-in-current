@@ -10,3 +10,11 @@ Only the existing signed-in, nonstacking, fully COME-IN-funded Grocery cash poli
 | Paid and partial refunds, cancellation after acceptance or fulfillment | Specify refund eligibility, reversal amount by funded share and refunded item, budget restoration and reuse eligibility, required evidence, and customer notice. | Retain the accepted discount and campaign accounting. Surface refund indicators to Admin for review. |
 
 Recommendation for approval review. Preserve existing accepted benefits and original records. If an expansion is approved, require immutable per-event accounting and exactly-once release against confirmed provider or authorized offline evidence. Partial refund allocation requires explicit handling of tax and nonrefundable components. No financial rule from this recommendation is active.
+
+## GLOBAL COUPON DISCOUNT BASE POLICY — OWNER APPROVED
+
+Approval date **28 November 2026**.
+
+Decision. Coupon discounts apply only to eligible product/item value. They do not directly apply to commission, delivery charges, taxes or other non-item charges. The same calculation policy applies to Grocery, Restaurant, Online and Offline coupon-enabled flows.
+
+The approval authorizes the calculation rule for existing and future enabled paths. The funding and channel restrictions above still apply. Before a taxable channel is enabled, validate the applicable taxable base and invoice treatment with the authorized tax professional. Confirm commission payer, seller/platform ledger and funding allocation with the accounting owner before enabling any new commercial integration. Existing refund evidence controls and external provider validation requirements continue to apply.
