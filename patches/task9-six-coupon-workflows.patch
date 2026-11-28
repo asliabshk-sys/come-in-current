@@ -1,0 +1,1465 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -104,7 +104,9 @@
+ async def _claim_payment_intent(orders, oid, payment_status):
+     claim = await orders.update_one(
+         {"_id": oid, "status": "pending_payment", "payment_status": payment_status,
+-         "razorpay_intent_state": {"$exists": False}},
++         "razorpay_intent_state": {"$exists": False},
++         "$or": [{"coupon_redemption": {"$exists": False}}, {"coupon_redemption.state": "reserved",
++                  "coupon_redemption.reservation_expires_at": {"$gt": now_utc()}}]},
+         {"$set": {"razorpay_intent_state": "creating", "updated_at": now_utc()}},
+     )
+     if claim.modified_count != 1:
+@@ -4799,16 +4801,137 @@
+     release_unpaid_cancellation: bool
+
+
++class CouponActivationIn(GroceryCouponActivationIn):
++    channel: Literal["grocery", "restaurant"]
++    allow_online: bool = False
++    restore_confirmed_full_refund: bool = False
++    restore_confirmed_partial_refund: bool = False
++    brand_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
++    brand_authorization_reference: Optional[str] = Field(default=None, min_length=5, max_length=150)
++    brand_fixed_contribution_paise: Optional[int] = Field(default=None, strict=True, gt=0, le=100_000_000_000)
++
++
++class ShopCouponBudgetIn(BaseModel):
++    budget_paise: int = Field(strict=True, gt=0, le=100_000_000_000)
++    redemption_limit: int = Field(strict=True, gt=0, le=10_000_000)
++
++
++@api.put("/seller/financial/coupon-budget/{shop_id}")
++async def set_shop_coupon_budget(shop_id: str, body: ShopCouponBudgetIn,
++                                 user: dict = Depends(require_role("shopkeeper"))):
++    async def apply(session):
++        shop = await _get_shop_or_404(shop_id, session=session)
++        _assert_shop_owner(shop, user)
++        key = f"coupon-shop-budget:{shop['_id']}"
++        previous = await db.financial_policy_drafts.find_one({"_id": key}, session=session) or {}
++        limits = body.model_dump()
++        if (previous.get("spent_paise", 0) + previous.get("reserved_paise", 0) > body.budget_paise
++                or previous.get("redemptions", 0) + previous.get("reservations", 0) > body.redemption_limit):
++            raise HTTPException(409, "Shop limits cannot be below recorded coupon usage.")
++        if all(previous.get(name) == value for name, value in limits.items()) and previous.get("owner_id") == user["id"]:
++            return limits
++        await db.shops.update_one({"_id": shop["_id"], "owner_id": user["id"]},
++                                {"$set": {"coupon_funding_checked_at": now_utc()}}, session=session)
++        await db.financial_policy_drafts.update_one({"_id": key},
++            {"$set": {**limits, "owner_id": user["id"]},
++             "$setOnInsert": {"spent_paise": 0, "reserved_paise": 0, "redemptions": 0, "reservations": 0}},
++            upsert=True, session=session)
++        await db.financial_audit.insert_one({"action": "coupon_shop_limits_updated", "shop_id": str(shop["_id"]),
++            "actor_id": user["id"], "before": {name: previous.get(name) for name in limits},
++            "after": limits, "created_at": now_utc()}, session=session)
++        return limits
++
++    return await _run_replacement_transaction(apply)
++
++
++@api.get("/seller/financial/coupon-drafts/{shop_id}")
++async def shop_coupon_drafts(shop_id: str, user: dict = Depends(require_role("shopkeeper"))):
++    _assert_shop_owner(await _get_shop_or_404(shop_id), user)
++    return [doc_out(row) async for row in db.financial_policy_drafts.find({
++        "status": "draft", "shop_ids": [shop_id], "restaurant_ids": {"$size": 0},
++        "funding_allocation_basis_points": {"seller": 10000},
++        "activated_coupon_code": {"$exists": False}, "superseded_by": {"$exists": False},
++    }, {"name": 1, "budget_paise": 1, "terms": 1, "shop_ids": 1}).sort("created_at", -1).limit(50)]
++
++
++@api.post("/seller/financial/promotion-drafts/{draft_id}/authorize-coupon-funding/{shop_id}")
++async def authorize_shop_coupon(draft_id: str, shop_id: str, user: dict = Depends(require_role("shopkeeper"))):
++    async def apply(session):
++        shop = await _get_shop_or_404(shop_id, session=session)
++        _assert_shop_owner(shop, user)
++        draft = await db.financial_policy_drafts.find_one({"_id": draft_id, "status": "draft",
++            "activated_coupon_code": {"$exists": False}, "superseded_by": {"$exists": False}}, session=session)
++        if (not draft or draft.get("shop_ids") != [shop_id] or draft.get("restaurant_ids")
++                or draft.get("funding_allocation_basis_points") != {"seller": 10000}):
++            raise HTTPException(409, "This draft does not authorize funding for your shop.")
++        key = f"coupon-shop-authorization:{draft_id}:{shop_id}:{user['id']}"
++        if not await db.financial_audit.find_one({"_id": key}, session=session):
++            await db.financial_audit.insert_one({"_id": key, "action": "coupon_shop_funding_authorized",
++                "draft_id": draft_id, "shop_id": shop_id, "actor_id": user["id"],
++                "budget_paise": draft["budget_paise"], "created_at": now_utc()}, session=session)
++        return {"authorized": True, "draft_id": draft_id, "shop_id": shop_id}
++
++    return await _run_replacement_transaction(apply)
++
++
++@api.post("/admin/financial/promotion-drafts/{draft_id}/activate-coupon")
++async def activate_coupon(draft_id: str, body: CouponActivationIn, user: dict = Depends(require_role("admin"))):
++    return await _activate_coupon(draft_id, body, user, extended=True)
++
++
++async def _validate_extended_coupon_activation(session, draft, body):
++    shares = draft.get("funding_allocation_basis_points") or {}
++    if (draft.get("stacking") or not draft.get("discount_model") or not shares
++            or any(type(value) is not int or value <= 0 for value in shares.values())
++            or sum(shares.values()) != 10000):
++        raise HTTPException(422, "Use a nonstacking coupon with valid funding percentages.")
++    if body.channel == "restaurant":
++        if draft.get("shop_ids") or not draft.get("restaurant_ids"):
++            raise HTTPException(422, "Select the eligible restaurants for this campaign.")
++    elif draft.get("restaurant_ids"):
++        raise HTTPException(422, "Restaurant campaigns cannot be activated for Grocery.")
++    if "seller" in shares:
++        shops = draft.get("shop_ids", [])
++        if shares != {"seller": 10000} or body.channel != "grocery" or len(shops) != 1:
++            raise HTTPException(422, "Shop funding requires one authorized Grocery shop.")
++        shop = await _get_shop_or_404(shops[0], session=session)
++        authorization = await db.financial_audit.find_one({
++            "_id": f"coupon-shop-authorization:{draft['_id']}:{shops[0]}:{shop['owner_id']}",
++        }, session=session)
++        if not authorization:
++            raise HTTPException(409, "The current shop owner has not authorized the draft.")
++        cap = await db.financial_policy_drafts.find_one({"_id": f"coupon-shop-budget:{shops[0]}",
++                                                        "owner_id": shop["owner_id"]}, session=session)
++        if not cap:
++            raise HTTPException(409, "The current shop owner has not configured shop-wide coupon limits.")
++
++    if body.brand_fixed_contribution_paise is not None and (
++        set(shares) != {"advertiser", "come_in"} or body.brand_fixed_contribution_paise >= draft["max_benefit_paise"]
++    ):
++        raise HTTPException(422, "A fixed brand contribution requires mixed funding and must be below the discount cap.")
++    if "advertiser" in shares:
++        if not body.brand_id or not body.brand_authorization_reference or len(body.brand_authorization_reference.strip()) < 5:
++            raise HTTPException(422, "Record the brand and its funding authorization.")
++    elif body.brand_id or body.brand_authorization_reference:
++        raise HTTPException(422, "Brand details require a brand funding allocation.")
++    return shop["owner_id"] if "seller" in shares else None
++
++
+ @api.post("/admin/financial/promotion-drafts/{draft_id}/activate-grocery-coupon")
+ async def activate_grocery_coupon(draft_id: str, body: GroceryCouponActivationIn, user: dict = Depends(require_role("admin"))):
++    return await _activate_coupon(draft_id, body, user)
++
++
++async def _activate_coupon(draft_id, body, user, *, extended=False):
+     if (body.customer_scope == "allowlist") != bool(body.customer_ids) or any(not ObjectId.is_valid(value) for value in body.customer_ids):
+         raise HTTPException(422, "Specify a valid customer audience")
+
+     async def apply(session):
+         draft = await db.financial_policy_drafts.find_one({"_id": draft_id, "status": "draft"}, session=session)
+-        if (not draft or draft.get("kind") not in {"shop", "campaign", "sponsored"}
+-                or draft.get("restaurant_ids") or draft.get("stacking") or not draft.get("discount_model")
+-                or draft.get("funding_allocation_basis_points") != {"come_in": 10000}):
++        if not draft or draft.get("kind") not in ({"shop", "campaign", "sponsored", "restaurant"} if extended else {"shop", "campaign", "sponsored"}):
++            raise HTTPException(422, "Invalid coupon campaign draft.")
++        if not extended and (draft.get("restaurant_ids") or draft.get("stacking") or not draft.get("discount_model")
++                             or draft.get("funding_allocation_basis_points") != {"come_in": 10000}):
+             raise HTTPException(422, "This checkout supports only explicitly configured, nonstacking COME-IN-funded Grocery campaigns")
+         key = f"coupon:{body.code}"
+         settings = body.model_dump()
+@@ -4818,6 +4941,7 @@
+             if existing.get("draft_id") == draft_id and existing.get("activation") == settings:
+                 return {"code": body.code, "status": existing["status"]}
+             raise HTTPException(409, "Coupon code is already assigned")
++        funding_owner_id = await _validate_extended_coupon_activation(session, draft, body) if extended else None
+         if utc(draft["expires_at"]) <= now_utc():
+             raise HTTPException(409, "Coupon campaign expired")
+         if draft.get("superseded_by"):
+@@ -4831,7 +4955,8 @@
+         if updated.modified_count != 1:
+             raise HTTPException(409, "This draft already has an activated coupon")
+         record = {**draft, "_id": key, "draft_id": draft_id, "status": "active", "activation": settings,
+-                  "spent_paise": 0, "redemptions": 0, "activated_by": user["id"], "activated_at": now_utc()}
++                  "spent_paise": 0, "redemptions": 0, "activated_by": user["id"], "activated_at": now_utc(),
++                  **({"funding_owner_id": funding_owner_id} if funding_owner_id else {})}
+         await db.financial_policy_drafts.insert_one(record, session=session)
+         await db.financial_audit.insert_one({"action": "grocery_coupon_activated", "coupon_code": body.code,
+             "draft_id": draft_id, "actor_id": user["id"], "created_at": now_utc()}, session=session)
+@@ -4850,9 +4975,9 @@
+ async def list_grocery_coupon_campaigns(_: dict = Depends(require_role("admin"))):
+     return [doc_out(row) async for row in db.financial_policy_drafts.find(
+         {"activation.code": {"$exists": True}},
+-        {"_id": 1, "activation.code": 1, "status": 1, "budget_paise": 1, "spent_paise": 1,
++        {"_id": 1, "activation.code": 1, "activation.brand_fixed_contribution_paise": 1, "status": 1, "budget_paise": 1, "spent_paise": 1,
+          "redemptions": 1, "starts_at": 1, "expires_at": 1, "max_redemptions": 1,
+-         "per_customer_limit": 1, "funding_allocation_basis_points": 1},
++         "per_customer_limit": 1, "funding_allocation_basis_points": 1, "reserved_paise": 1, "reservations": 1},
+     ).sort("activated_at", -1).limit(100)]
+
+
+@@ -4865,15 +4990,23 @@
+         campaign = await db.financial_policy_drafts.find_one({"_id": f"coupon:{code}"}, session=session)
+         if not campaign:
+             raise HTTPException(404, "Coupon campaign not found")
++        channel = campaign["activation"].get("channel", "grocery")
++        order_collection = _coupon_orders(channel)
++        spent_event, released_event = f"{channel}_coupon_spent", f"{channel}_coupon_released"
++        partial_event = f"{channel}_coupon_partially_released"
+         audit = {row["_id"]: row async for row in db.financial_audit.aggregate([
+-            {"$match": {"coupon_code": code, "action": {"$in": ["grocery_coupon_spent", "grocery_coupon_released"]}}},
++            {"$match": {"coupon_code": code, "action": {"$in": [spent_event, released_event, partial_event]}}},
+             {"$group": {"_id": "$action", "paise": {"$sum": "$amount_paise"}, "count": {"$sum": 1}}},
+         ], session=session)}
+-        spend = audit.get("grocery_coupon_spent", {"paise": 0, "count": 0})
+-        release = audit.get("grocery_coupon_released", {"paise": 0, "count": 0})
+-        receipts = {row["_id"]: row async for row in db.orders.aggregate([
++        spend = audit.get(spent_event, {"paise": 0, "count": 0})
++        release = audit.get(released_event, {"paise": 0, "count": 0})
++        partial = audit.get(partial_event, {"paise": 0, "count": 0})
++        receipts = {row["_id"]: row async for row in order_collection.aggregate([
+             {"$match": {"coupon_redemption.code": code, "coupon_redemption.state": {"$in": ["spent", "released"]}}},
+-            {"$group": {"_id": "$coupon_redemption.state", "paise": {"$sum": "$coupon_redemption.discount_paise"},
++            {"$group": {"_id": "$coupon_redemption.state", "paise": {"$sum": {"$cond": [{"$eq": ["$coupon_redemption.state", "spent"]},
++                        {"$subtract": ["$coupon_redemption.discount_paise",
++                                       {"$ifNull": ["$coupon_redemption.partially_released_paise", 0]}]},
++                        "$coupon_redemption.discount_paise"]}},
+                         "count": {"$sum": 1}, "refund_review_count": {"$sum": {"$cond": [
+                             {"$or": [{"$in": ["$payment_status", ["refunded", "refund_pending"]]},
+                                      {"$not": [{"$in": [{"$ifNull": ["$refund_status", ""]}, ["", "none", "not_refunded"]]}]}]},
+@@ -4883,53 +5016,77 @@
+         active = receipts.get("spent", {"paise": 0, "count": 0, "refund_review_count": 0})
+         released = receipts.get("released", {"paise": 0, "count": 0})
+         mismatches = await db.financial_audit.aggregate([
+-            {"$match": {"coupon_code": code, "action": {"$in": ["grocery_coupon_spent", "grocery_coupon_released"]}}},
++            {"$match": {"coupon_code": code, "action": {"$in": [spent_event, released_event, partial_event]}}},
+             {"$group": {"_id": "$order_id", "spent": {"$sum": {"$cond": [
+-                {"$eq": ["$action", "grocery_coupon_spent"]}, 1, 0]}},
+-                "released": {"$sum": {"$cond": [{"$eq": ["$action", "grocery_coupon_released"]}, 1, 0]}},
++                {"$eq": ["$action", spent_event]}, 1, 0]}},
++                "released": {"$sum": {"$cond": [{"$eq": ["$action", released_event]}, 1, 0]}},
+                 "bad_funding": {"$sum": {"$cond": [{"$or": [
+                     {"$ne": [{"$ifNull": ["$campaign_id", f"coupon:{code}"]}, f"coupon:{code}"]},
+-                    {"$ne": [{"$ifNull": ["$funding_paise.come_in", "$amount_paise"]}, "$amount_paise"]},
++                    {"$ne": [{"$sum": {"$map": {"input": {"$objectToArray": {"$ifNull": ["$funding_paise", {"come_in": "$amount_paise"}]}},
++                        "as": "share", "in": "$$share.v"}}}, "$amount_paise"]},
+                 ]}, 1, 0]}},
+                 "gross_paise": {"$sum": {"$cond": [
+-                    {"$eq": ["$action", "grocery_coupon_spent"]}, "$amount_paise", 0]}},
++                    {"$eq": ["$action", spent_event]}, "$amount_paise", 0]}},
++                "partial_paise": {"$sum": {"$cond": [{"$eq": ["$action", partial_event]}, "$amount_paise", 0]}},
+                 "released_paise": {"$sum": {"$cond": [
+-                    {"$eq": ["$action", "grocery_coupon_released"]}, "$amount_paise", 0]}},
++                    {"$eq": ["$action", released_event]}, "$amount_paise", 0]}},
+             }},
+             {"$set": {"order_oid": {"$convert": {"input": "$_id", "to": "objectId", "onError": None}}}},
+-            {"$lookup": {"from": "orders", "localField": "order_oid", "foreignField": "_id", "as": "orders"}},
++            {"$lookup": {"from": order_collection.name, "localField": "order_oid", "foreignField": "_id", "as": "orders"}},
+             {"$set": {"receipt": {"$arrayElemAt": ["$orders.coupon_redemption", 0]}}},
+             {"$match": {"$expr": {"$not": [{"$and": [
+                 {"$eq": ["$spent", 1]},
+                 {"$eq": ["$bad_funding", 0]},
+                 {"$eq": ["$receipt.code", code]},
+                 {"$eq": [{"$ifNull": ["$receipt.campaign_id", f"coupon:{code}"]}, f"coupon:{code}"]},
+-                {"$eq": [{"$ifNull": ["$receipt.funding_paise.come_in", "$receipt.discount_paise"]}, "$receipt.discount_paise"]},
++                {"$eq": [{"$sum": {"$map": {"input": {"$objectToArray": {"$ifNull": ["$receipt.funding_paise", {"come_in": "$receipt.discount_paise"}]}},
++                    "as": "share", "in": "$$share.v"}}}, "$receipt.discount_paise"]},
+                 {"$eq": ["$gross_paise", "$receipt.discount_paise"]},
++                {"$eq": ["$partial_paise", {"$ifNull": ["$receipt.partially_released_paise", 0]}]},
+                 {"$or": [
+                     {"$and": [{"$eq": ["$receipt.state", "spent"]}, {"$eq": ["$released", 0]}]},
+                     {"$and": [{"$eq": ["$receipt.state", "released"]}, {"$eq": ["$released", 1]},
+-                              {"$eq": ["$gross_paise", "$released_paise"]}]},
++                              {"$eq": ["$gross_paise", {"$add": ["$released_paise", "$partial_paise"]}]}]},
+                 ]},
+             ]}]}}},
+             {"$count": "orders"},
+         ], session=session).to_list(1)
+         unmatched_orders = mismatches[0]["orders"] if mismatches else 0
+         spent, count = campaign["spent_paise"], campaign["redemptions"]
+-        reconciled = (unmatched_orders == 0 and 0 <= spent <= campaign["budget_paise"] and 0 <= count <= campaign["max_redemptions"]
+-                      and spent == spend["paise"] - release["paise"] == active["paise"]
++        reserved = campaign.get("reserved_paise", 0)
++        reservations = campaign.get("reservations", 0)
++        held = await order_collection.aggregate([
++            {"$match": {"coupon_redemption.code": code, "coupon_redemption.state": "reserved"}},
++            {"$group": {"_id": None, "paise": {"$sum": "$coupon_redemption.discount_paise"}, "count": {"$sum": 1},
++                        "review": {"$sum": {"$cond": ["$coupon_redemption.reconciliation_required", 1, 0]}}}},
++        ], session=session).to_list(1)
++        held = held[0] if held else {"paise": 0, "count": 0, "review": 0}
++        reconciled = (unmatched_orders == 0 and 0 <= spent + reserved <= campaign["budget_paise"]
++                      and 0 <= count + reservations <= campaign["max_redemptions"]
++                      and reserved == held["paise"] and reservations == held["count"]
++                      and spent == spend["paise"] - release["paise"] - partial["paise"] == active["paise"]
+                       and count == spend["count"] - release["count"] == active["count"]
+-                      and release["paise"] == released["paise"] and release["count"] == released["count"])
++                      and release["count"] == released["count"])
+         return {"code": code, "status": "balanced" if reconciled else "review_required",
+                 "funding_allocation_basis_points": campaign["funding_allocation_basis_points"],
+                 "budget_paise": campaign["budget_paise"], "spent_paise": spent,
+-                "remaining_paise": campaign["budget_paise"] - spent,
++                "remaining_paise": campaign["budget_paise"] - spent - reserved,
++                "reserved_paise": reserved, "reservations": reservations, "payment_review_orders": held["review"],
+                 "active_redemptions": count, "receipt_paise": active["paise"], "receipt_count": active["count"],
+                 "unmatched_audit_orders": unmatched_orders,
+                 "refund_review_orders": active["refund_review_count"],
+-                "audit_spent_paise": spend["paise"], "audit_released_paise": release["paise"]}
++                "audit_spent_paise": spend["paise"], "audit_released_paise": release["paise"],
++                "audit_partially_released_paise": partial["paise"]}
+
+     return await _run_replacement_transaction(read)
++
++
++@api.get("/admin/financial/coupons/{code}/funding-ledger")
++async def coupon_funding_ledger(code: str, _: dict = Depends(require_role("admin"))):
++    if not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{2,31}", code):
++        raise HTTPException(404, "Coupon campaign not found.")
++    return [doc_out(row) async for row in db.financial_audit.find({"coupon_code": code,
++        "funding_paise": {"$exists": True}}).sort("created_at", -1).limit(100)]
+
+
+ @api.patch("/admin/financial/grocery-coupons/{code}")
+@@ -4972,7 +5129,17 @@
+     return min(offered, eligible_item_paise, campaign["max_benefit_paise"])
+
+
+-async def _grocery_coupon_terms(code, user, lines, shop_id, totals, *, session=None):
++async def _grocery_coupon_terms(code, user, lines, shop_id, totals, *, session=None, channel="grocery"):
++    try:
++        return await _checkout_coupon_terms(code, user, lines, shop_id, totals, session, channel)
++    except HTTPException as exc:
++        reason = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
++        logger.info("coupon_rejected", extra={"coupon_channel": channel, "rejection_reason": reason,
++                                               "http_status": exc.status_code})
++        raise
++
++
++async def _checkout_coupon_terms(code, user, lines, shop_id, totals, session, channel):
+     if not user or user.get("role") != "customer":
+         raise HTTPException(403, "Sign in as a customer to apply a coupon")
+     campaign = await db.financial_policy_drafts.find_one({"_id": f"coupon:{code}", "status": "active"}, session=session)
+@@ -4981,29 +5148,88 @@
+         raise HTTPException(409, detail={"code": "quote_changed",
+             "message": "This coupon is unavailable or outside its valid dates. Request a fresh quote and review the total."})
+     activation = campaign["activation"]
++    shares = campaign.get("funding_allocation_basis_points") or {}
++    extended = "channel" in activation
++    if (activation.get("channel", "grocery") != channel or activation.get("code") != code or not campaign.get("activated_by")
++            or not shares or any(type(v) is not int or v <= 0 for v in shares.values()) or sum(shares.values()) != 10000
++            or not set(shares) <= {"come_in", "seller", "advertiser"}
++            or ("seller" in shares and (shares != {"seller": 10000} or campaign.get("shop_ids") != [shop_id] or not extended))
++            or ("advertiser" in shares and (not activation.get("brand_id") or not activation.get("brand_authorization_reference")))
++            or (not extended and shares != {"come_in": 10000})):
++        raise HTTPException(409, "Coupon funding or checkout scope is unavailable.")
+     if activation["customer_scope"] == "allowlist" and user["id"] not in activation["customer_ids"]:
+         raise HTTPException(403, "This account is not eligible for the coupon")
+-    if campaign["shop_ids"] and shop_id not in campaign["shop_ids"]:
+-        raise HTTPException(409, "Coupon is not valid for this shop")
+-    amount = sum((money(_line_amount(line)) for line in lines
+-                  if (not campaign["product_ids"] or line["product_id"] in campaign["product_ids"])
+-                  and (not campaign["category_ids"] or line.get("category_id") in campaign["category_ids"])), Decimal("0"))
+-    eligible_paise = int(amount * 100)
+-    discount = _coupon_item_discount_paise(campaign, eligible_paise)
+-    # Preserve the existing one-paise cash payment minimum. This can only
+-    # reduce the item benefit and never makes non-item charges eligible.
+-    discount = min(discount, int(money(totals["total"]) * 100) - 1)
++    merchants = campaign["shop_ids"] if channel == "grocery" else campaign["restaurant_ids"]
++    if merchants and shop_id not in merchants:
++        raise HTTPException(409, "Coupon is not valid for this merchant")
++    if "seller" in shares:
++        shop = await _get_shop_or_404(shop_id, session=session)
++        if not campaign.get("funding_owner_id") or shop["owner_id"] != campaign["funding_owner_id"]:
++            raise HTTPException(409, "The shop coupon funding authorization changed.")
++        if session is not None:
++            await db.shops.update_one({"_id": shop["_id"], "owner_id": campaign["funding_owner_id"]},
++                {"$set": {"coupon_funding_checked_at": now_utc()}}, session=session)
++
++    eligible = [(index, int(money(_line_amount(line) if channel == "grocery" else line["line_total"]) * 100))
++                for index, line in enumerate(lines)
++                if (not campaign["product_ids"] or (line.get("product_id") or line.get("menu_item_id")) in campaign["product_ids"])
++                and (not campaign["category_ids"] or line.get("category_id") in campaign["category_ids"])]
++    eligible_paise = sum(amount for _, amount in eligible)
++    discount = min(_coupon_item_discount_paise(campaign, eligible_paise), int(money(totals["total"]) * 100) - 1)
+     spent = count = 0
+-    async for row in db.orders.find({"customer_id": user["id"], "coupon_redemption.code": code,
+-                                     "coupon_redemption.state": "spent"}, {"coupon_redemption.discount_paise": 1}, session=session):
++    async for row in _coupon_orders(channel).find({"customer_id": user["id"], "coupon_redemption.code": code,
++                                     "coupon_redemption.state": {"$in": ["spent", "reserved"]}},
++                                     {"coupon_redemption.discount_paise": 1}, session=session):
+         count += 1
+         spent += row["coupon_redemption"]["discount_paise"]
+-    if discount <= 0 or campaign["spent_paise"] + discount > campaign["budget_paise"] or campaign["redemptions"] >= campaign["max_redemptions"]:
++    if discount <= 0 or campaign["spent_paise"] + campaign.get("reserved_paise", 0) + discount > campaign["budget_paise"] or campaign["redemptions"] + campaign.get("reservations", 0) >= campaign["max_redemptions"]:
+         raise HTTPException(409, "Coupon campaign budget or redemption limit reached")
+     if spent + discount > campaign["customer_budget_paise"] or count >= campaign["per_customer_limit"]:
+         raise HTTPException(409, "Your coupon limit has been reached")
+-    return {"code": code, "discount_paise": discount, "funded_by": "COME-IN", "terms": campaign["terms"],
++    terms = {"code": code, "discount_paise": discount, "funded_by": "COME-IN", "terms": campaign["terms"],
+             "cancellation_terms": campaign["cancellation_terms"], "release_unpaid_cancellation": activation["release_unpaid_cancellation"]}
++    if extended:
++        fixed = activation.get("brand_fixed_contribution_paise")
++        if fixed is not None:
++            if type(fixed) is not int or not 0 < fixed < discount or set(shares) != {"advertiser", "come_in"}:
++                raise HTTPException(409, "Eligible items do not support the configured fixed funding allocation.")
++            funding_paise = {"advertiser": fixed, "come_in": discount - fixed}
++        else:
++            funding_paise = _allocate_coupon_paise(discount, list(sorted(shares.items())))
++        item_discounts = _allocate_coupon_paise(discount, eligible)
++        unassigned_funding = dict(funding_paise)
++        item_funding = {}
++        for index, item_discount in item_discounts.items():
++            amounts = _allocate_coupon_paise(item_discount, list(unassigned_funding.items())) if item_discount else {
++                key: 0 for key in unassigned_funding
++            }
++            item_funding[str(index)] = amounts
++            for key, value in amounts.items():
++                unassigned_funding[key] -= value
++        terms.update({"channel": channel, "allow_online": activation["allow_online"],
++                      "restore_confirmed_full_refund": activation["restore_confirmed_full_refund"],
++                      "restore_confirmed_partial_refund": activation.get("restore_confirmed_partial_refund", False),
++                      "funded_by": " + ".join({"come_in": "COME-IN", "seller": "Shop", "advertiser": "Brand"}[key] for key in funding_paise),
++                      "funding_paise": funding_paise, "eligible_item_paise": eligible_paise,
++                      "item_discount_paise": {str(key): value for key, value in item_discounts.items()},
++                      "item_value_paise": {str(key): value for key, value in eligible},
++                      "item_funding_paise": item_funding,
++                      "funding_parties": {**({"seller": shop_id} if "seller" in shares else {}),
++                                          **({"advertiser": activation["brand_id"]} if "advertiser" in shares else {})}})
++    return terms
++
++
++def _coupon_orders(channel):
++    return db.restaurant_orders if channel == "restaurant" else db.orders
++
++
++def _allocate_coupon_paise(amount, weighted_keys):
++    """Allocate exactly, favoring larger remainders and using stable order for ties."""
++    total = sum(weight for _, weight in weighted_keys)
++    quotients = [divmod(amount * weight, total) for _, weight in weighted_keys]
++    remainder = amount - sum(value for value, _ in quotients)
++    recipients = set(sorted(range(len(quotients)), key=lambda index: -quotients[index][1])[:remainder])
++    return {key: quotients[index][0] + int(index in recipients) for index, (key, _) in enumerate(weighted_keys)}
+
+
+ def _apply_grocery_coupon(totals, coupon):
+@@ -5019,33 +5245,68 @@
+         totals["total"] = float(subtotal - discount + other_payable_components)
+
+
+-async def _record_grocery_coupon_event(session, order, coupon, action, *, actor_id=None):
+-    delta = coupon["discount_paise"] if action == "spent" else -coupon["discount_paise"]
++def _coupon_receipt(coupon, order_id, online=False):
++    return {**coupon, "state": "reserved" if online else "spent",
++            "campaign_id": f"coupon:{coupon['code']}", "redemption_id": str(order_id),
++            "funding_paise": coupon.get("funding_paise", {"come_in": coupon["discount_paise"]}),
++            **({"reservation_expires_at": now_utc() + timedelta(minutes=GROCERY_PAYMENT_WINDOW_MINUTES)} if online else {})}
++
++
++async def _record_grocery_coupon_event(session, order, coupon, action, *, actor_id=None, refund_id=None):
++    amount = coupon["discount_paise"]
+     query = {"_id": f"coupon:{coupon['code']}"}
+-    if action == "released":
+-        query.update({"spent_paise": {"$gte": -delta}, "redemptions": {"$gte": 1}})
++    movements = {
++        "spent": {"spent_paise": amount, "redemptions": 1},
++        "released": {"spent_paise": -amount, "redemptions": -1},
++        "reserved": {"reserved_paise": amount, "reservations": 1},
++        "captured": {"reserved_paise": -amount, "reservations": -1, "spent_paise": amount, "redemptions": 1},
++        "reservation_released": {"reserved_paise": -amount, "reservations": -1},
++        "partially_released": {"spent_paise": -amount},
++    }
++    if action in {"released", "partially_released"}:
++        query.update({"spent_paise": {"$gte": amount}, "redemptions": {"$gte": 1}})
++    elif action in {"captured", "reservation_released"}:
++        query.update({"reserved_paise": {"$gte": amount}, "reservations": {"$gte": 1}})
+     else:
+         now = now_utc()
+         query.update({"status": "active", "starts_at": {"$lte": now}, "expires_at": {"$gt": now}})
+         query["$expr"] = {"$and": [
+-            {"$lte": [{"$add": ["$spent_paise", delta]}, "$budget_paise"]},
+-            {"$lt": ["$redemptions", "$max_redemptions"]},
++            {"$lte": [{"$add": ["$spent_paise", {"$ifNull": ["$reserved_paise", 0]}, amount]}, "$budget_paise"]},
++            {"$lt": [{"$add": ["$redemptions", {"$ifNull": ["$reservations", 0]}]}, "$max_redemptions"]},
+         ]}
+-    update = await db.financial_policy_drafts.update_one(query,
+-        {"$inc": {"spent_paise": delta, "redemptions": 1 if action == "spent" else -1}}, session=session)
++    update = await db.financial_policy_drafts.update_one(query, {"$inc": movements[action]}, session=session)
++    shop_id = (coupon.get("funding_parties") or {}).get("seller")
++    if update.matched_count and shop_id:
++        shop_limit = {"_id": f"coupon-shop-budget:{shop_id}"}
++        if action in {"spent", "reserved"}:
++            shop_limit["$expr"] = {"$and": [
++                {"$lte": [{"$add": ["$spent_paise", "$reserved_paise", amount]}, "$budget_paise"]},
++                {"$lt": [{"$add": ["$redemptions", "$reservations"]}, "$redemption_limit"]},
++            ]}
++        else:
++            shop_limit.update({field: {"$gte": -delta} for field, delta in movements[action].items() if delta < 0})
++        shop_update = await db.financial_policy_drafts.update_one(shop_limit, {"$inc": movements[action]}, session=session)
++        if not shop_update.matched_count:
++            raise HTTPException(409, "Shop coupon budget or usage limit prevents this update.")
++
+     if update.matched_count != 1:
+-        if action == "spent":
+-            raise HTTPException(409, detail={"code": "quote_changed",
+-                "message": "This coupon is no longer available. No order was placed. Request a fresh quote and review the total."})
+-        raise HTTPException(409, "Coupon accounting record is unavailable")
+-    await db.financial_audit.insert_one({"action": f"grocery_coupon_{action}", "coupon_code": coupon["code"],
++        raise HTTPException(409, detail={"code": "quote_changed",
++            "message": "Coupon accounting changed. No coupon update was confirmed. Refresh or contact support."})
++    channel = coupon.get("channel", "grocery")
++    event = "spent" if action == "captured" else action
++    await db.financial_audit.insert_one({"action": f"{channel}_coupon_{event}", "coupon_code": coupon["code"],
++        "event": action, "order_kind": channel, "funding_parties": coupon.get("funding_parties", {}),
++        "settlement_status": {"reserved": "reservation_only", "reservation_released": "reservation_released",
++                              "released": "liability_reversed", "partially_released": "liability_reversed"}.get(action, "unsettled_liability"),
++        **({"refund_id": refund_id} if refund_id else {}),
+         "order_id": str(order["_id"]), "actor_id": actor_id or order["customer_id"],
+         "customer_id": order["customer_id"], "campaign_id": query["_id"],
+-        "funding_paise": {"come_in": abs(delta)}, "amount_paise": abs(delta), "created_at": now_utc()}, session=session)
+-    if action != "spent":
++        "funding_paise": coupon.get("funding_paise", {"come_in": amount}), "amount_paise": amount, "created_at": now_utc()}, session=session)
++    if action not in {"spent", "reserved"}:
+         return
+     campaign = await db.financial_policy_drafts.find_one(query["_id"], session=session)
+-    if campaign["spent_paise"] < campaign["budget_paise"] and campaign["redemptions"] < campaign["max_redemptions"]:
++    if (campaign["spent_paise"] + campaign.get("reserved_paise", 0) < campaign["budget_paise"]
++            and campaign["redemptions"] + campaign.get("reservations", 0) < campaign["max_redemptions"]):
+         return
+     admins = db.users.find({"role": "admin"}, {"_id": 1}, session=session)
+     created_at = now_utc()
+@@ -5057,6 +5318,131 @@
+     } async for admin in admins]
+     if notices:
+         await db.notifications.insert_many(notices, session=session)
++
++
++async def _transition_coupon(session, order, channel, action, *, refund_id=None):
++    coupon = order.get("coupon_redemption") or {}
++    expected = "spent" if action == "released" else "reserved"
++    if coupon.get("state") != expected:
++        return
++    state = "spent" if action == "captured" else "released"
++    written = await _coupon_orders(channel).update_one(
++        {"_id": order["_id"], "coupon_redemption.state": expected},
++        {"$set": {"coupon_redemption.state": state}}, session=session,
++    )
++    if written.modified_count != 1:
++        raise HTTPException(409, "Coupon changed while recording the order event.")
++    if action == "released" and coupon.get("partially_released_paise"):
++        coupon = {**coupon, "discount_paise": coupon["discount_paise"] - coupon["partially_released_paise"],
++                  "funding_paise": {key: value - coupon["partially_released_funding_paise"].get(key, 0)
++                                    for key, value in coupon["funding_paise"].items()}}
++    await _record_grocery_coupon_event(session, order, coupon, action, refund_id=refund_id)
++
++
++async def _coupon_confirmed_refund(session, order, channel, refund_id, *, full, payment=None):
++    coupon = order.get("coupon_redemption") or {}
++    if coupon.get("state") != "spent":
++        return
++    captured = bool(payment and payment.get("status") == "paid" and payment.get("gateway_payment_id")
++                    and payment.get("order_id") == str(order["_id"]) and payment.get("customer_id") == order.get("customer_id")
++                    and payment.get("currency") == "INR" and money(payment.get("amount", -1)) == money(order["total"]))
++    if full and captured and coupon.get("restore_confirmed_full_refund"):
++        await _transition_coupon(session, order, channel, "released", refund_id=refund_id)
++        return
++    key = f"coupon-refund-review:{channel}:{order['_id']}:{refund_id}"
++    await db.financial_audit.update_one({"_id": key}, {"$setOnInsert": {
++        "action": "coupon_refund_review", "refund_id": refund_id, "order_id": str(order["_id"]),
++        "order_kind": channel, "coupon_code": coupon["code"], "created_at": now_utc(),
++        "reason": ("capture_evidence_missing" if not captured else "original_terms_retain_coupon"
++                   if full else "refund_has_no_verified_item_allocation"),
++    }}, upsert=True, session=session)
++
++
++class CouponPartialRestorationIn(BaseModel):
++    refund_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,100}$")
++    original_line_indexes: list[Annotated[int, Field(ge=0, strict=True)]] = Field(min_length=1, max_length=100)
++
++
++@api.post("/admin/financial/coupons/{channel}/{order_id}/partial-restoration")
++async def restore_coupon_line_funding(channel: Literal["grocery", "restaurant"], order_id: str,
++                                      body: CouponPartialRestorationIn, user: dict = Depends(require_role("admin"))):
++    oid = _object_id_or_404(order_id, "Order")
++    indexes = sorted(set(body.original_line_indexes))
++    if len(indexes) != len(body.original_line_indexes):
++        raise HTTPException(422, "Select each original order line once.")
++    indexes = [str(index) for index in indexes]
++    collection = _coupon_orders(channel)
++    payments = db.restaurant_payments if channel == "restaurant" else db.grocery_payments
++    event_key = f"coupon-partial:{channel}:{order_id}:{body.refund_id}"
++
++    async def apply(session):
++        existing = await db.financial_audit.find_one({"_id": event_key}, session=session)
++        if existing:
++            if existing["line_indexes"] != indexes:
++                raise HTTPException(409, "This refund was already allocated to other lines.")
++            return existing["result"]
++        order = await collection.find_one({"_id": oid}, session=session)
++        coupon = (order or {}).get("coupon_redemption") or {}
++        if coupon.get("state") != "spent" or not coupon.get("restore_confirmed_partial_refund"):
++            raise HTTPException(409, "The original coupon does not allow partial restoration.")
++        if set(indexes) & set(coupon.get("partially_released_lines", [])):
++            raise HTTPException(409, "One or more original lines already have a restoration.")
++        if not set(indexes) <= set(coupon.get("item_funding_paise", {})):
++            raise HTTPException(422, "Restoration requires complete original coupon-eligible lines.")
++        payment = await payments.find_one({"order_id": order_id, "status": "paid", "currency": "INR",
++            "customer_id": order["customer_id"], "gateway_payment_id": {"$type": "string", "$ne": ""}}, session=session)
++        reference = ((payment or {}).get("provider_refunds") or {}).get(body.refund_id) or {}
++        net_items = sum(coupon["item_value_paise"][i] - coupon["item_discount_paise"][i] for i in indexes)
++        if (not payment or amount_to_paise(payment["amount"]) != amount_to_paise(order["total"])
++                or reference.get("status") not in {"processed", "refunded"} or net_items <= 0
++                or reference.get("amount") != net_items):
++            raise HTTPException(409, "Verified refund does not match the original net line amounts. Review tax or other adjustments separately.")
++        funding = {key: sum(coupon["item_funding_paise"][i][key] for i in indexes) for key in coupon["funding_paise"]}
++        amount = sum(funding.values())
++        if amount <= 0 or amount + coupon.get("partially_released_paise", 0) > coupon["discount_paise"]:
++            raise HTTPException(409, "No eligible coupon funding remains for these lines.")
++        increments = {"coupon_redemption.partially_released_paise": amount}
++        increments.update({f"coupon_redemption.partially_released_funding_paise.{key}": value for key, value in funding.items()})
++        await collection.update_one({"_id": oid}, {"$inc": increments,
++            "$addToSet": {"coupon_redemption.partially_released_lines": {"$each": indexes}}}, session=session)
++        await _record_grocery_coupon_event(session, order, {**coupon, "discount_paise": amount, "funding_paise": funding},
++                                           "partially_released", actor_id=user["id"], refund_id=body.refund_id)
++        result = {"restored_funding_paise": funding, "restored_budget_paise": amount, "customer_cash_change_paise": 0}
++        await db.financial_audit.insert_one({"_id": event_key, "action": "coupon_partial_line_allocation",
++            "order_id": order_id, "order_kind": channel, "coupon_code": coupon["code"], "refund_id": body.refund_id,
++            "actor_id": user["id"], "line_indexes": indexes, "result": result, "created_at": now_utc()}, session=session)
++        return result
++
++    return await _run_replacement_transaction(apply)
++
++
++@api.get("/admin/financial/coupons/{channel}/{order_id}/cod-refund-basis")
++async def coupon_cod_refund_basis(channel: Literal["grocery", "restaurant"], order_id: str,
++                                  _: dict = Depends(require_role("admin"))):
++    oid = _object_id_or_404(order_id, "Order")
++    order = await _coupon_orders(channel).find_one({"_id": oid})
++    if not order or order.get("payment_method") != "cod" or not order.get("coupon_redemption"):
++        raise HTTPException(404, "Coupon COD order not found.")
++    audit = await db.financial_audit.find_one({"order_id": order_id, "order_kind": channel,
++        "action": "manual_cash_collection_confirmed", "actor_id": order.get("cash_collection_confirmed_by"),
++        "created_at": order.get("cash_collection_confirmed_at")})
++    verified = bool(order.get("payment_status") == "cash_collected" and order.get("cash_collection_confirmed_at")
++                    and order.get("cash_collection_confirmed_by") and audit and audit.get("order_total_at_confirmation") == order["total"])
++    return {"status": "pending_refund_review" if verified else "cash_collection_unverified",
++            "verified_cash_paise": amount_to_paise(order["total"]) if verified else None,
++            "excluded_coupon_paise": order["coupon_redemption"]["discount_paise"]}
++
++
++def _coupon_has_payment_evidence(order):
++    return any(order.get(key) for key in (
++        "razorpay_payment_id", "gateway_payment_id", "cash_collection_confirmed_at",
++    )) or order.get("refund_status") not in {None, "", "none", "not_refunded"}
++
++
++def _check_coupon_payment_deadline(order):
++    coupon = order.get("coupon_redemption") or {}
++    if coupon and (coupon.get("state") != "reserved" or utc(coupon["reservation_expires_at"]) <= now_utc()):
++        raise HTTPException(409, "This coupon payment window ended. Contact support if a payment is outstanding.")
+
+
+ @api.post("/grocery/quotes")
+@@ -5166,7 +5552,8 @@
+     current_totals["total"] = round(max(0.0, current_totals["total"] - reward_discount), 2)
+     coupon = quote.get("coupon")
+     if coupon:
+-        if body.payment_method not in {"cod", "cash_shop", "pickup"}:
++        if (body.payment_method not in {"cod", "cash_shop", "pickup"}
++                and not (body.payment_method == "online_razorpay" and coupon.get("allow_online"))):
+             raise HTTPException(422, "This coupon is available only for Grocery cash payment")
+         _apply_grocery_coupon(current_totals, await _grocery_coupon_terms(coupon["code"], user, current_lines, shop_id, current_totals))
+     old_stock_snapshot = [(x["product_id"], x.get("variant_id"), x.get("stock_at_quote")) for x in quote["items"]]
+@@ -5258,13 +5645,11 @@
+             if coupon:
+                 order_doc.setdefault("_id", ObjectId())
+                 order_doc["coupon_discount"] = coupon["discount_paise"] / 100
+-                order_doc["coupon_redemption"] = {**coupon, "state": "spent", "campaign_id": f"coupon:{coupon['code']}",
+-                                                  "redemption_id": str(order_doc["_id"]),
+-                                                  "funding_paise": {"come_in": coupon["discount_paise"]}}
++                order_doc["coupon_redemption"] = _coupon_receipt(coupon, order_doc["_id"], body.payment_method == "online_razorpay")
+             res = await db.orders.insert_one(order_doc, session=session)
+             order_doc["_id"] = res.inserted_id
+             if coupon:
+-                await _record_grocery_coupon_event(session, order_doc, coupon, "spent")
++                await _record_grocery_coupon_event(session, order_doc, coupon, order_doc["coupon_redemption"]["state"])
+             if reward_discount > 0:
+                 await _consume_shopping_reward(session, user["id"], reward_discount, str(res.inserted_id), now)
+                 await db.orders.update_one({"_id": res.inserted_id}, {"$set": {"reward_discount": reward_discount}}, session=session)
+@@ -5388,9 +5773,9 @@
+             if order.get("payment_status") not in {"cod_pending", "awaiting_upi_payment", "pay_at_pickup_pending", "pay_at_shop_pending", "razorpay_pending"}:
+                 raise HTTPException(status_code=409, detail="Payment may already have been collected or used. Contact support; no refund has been issued")
+             coupon = order.get("coupon_redemption") or {}
+-            payment_evidence = any(order.get(key) for key in (
+-                "razorpay_payment_id", "gateway_payment_id", "cash_collection_confirmed_at",
+-            )) or order.get("refund_status") not in {None, "", "none", "not_refunded"}
++            payment_evidence = _coupon_has_payment_evidence(order)
++            if coupon.get("state") == "reserved" and order.get("razorpay_intent_state"):
++                raise HTTPException(409, "An online coupon payment requires reconciliation before cancellation.")
+             if coupon and payment_evidence:
+                 raise HTTPException(409, "Payment or refund evidence requires support review. Coupon funds were retained.")
+             await _restore_grocery_order_stock(session, order)
+@@ -5409,6 +5794,8 @@
+             )
+             if result.modified_count != 1:
+                 raise HTTPException(status_code=409, detail="Order changed while cancellation was processing; refresh your orders")
++            if coupon.get("state") == "reserved":
++                await _transition_coupon(session, order, "grocery", "reservation_released")
+             if coupon.get("state") == "spent" and coupon.get("release_unpaid_cancellation"):
+                 await _record_grocery_coupon_event(session, order, coupon, "released", actor_id=actor.get("id"))
+                 await db.orders.update_one({"_id": oid}, {"$set": {"coupon_redemption.state": "released"}}, session=session)
+@@ -6198,10 +6585,43 @@
+     return await _run_replacement_transaction(apply)
+
+
++async def _expire_coupon_reservations():
++    for channel in ("grocery", "restaurant"):
++        orders = _coupon_orders(channel)
++        due = {"coupon_redemption.state": "reserved", "coupon_redemption.reservation_expires_at": {"$lte": now_utc()},
++               "coupon_redemption.reconciliation_required": {"$ne": True}}
++        for candidate in await orders.find(due, {"_id": 1}).limit(50).to_list(50):
++            async def expire(session):
++                order = await orders.find_one({"_id": candidate["_id"], **due}, session=session)
++                if not order:
++                    return
++                if order.get("razorpay_intent_state") or order.get("status") != "pending_payment" or _coupon_has_payment_evidence(order):
++                    await orders.update_one({"_id": order["_id"]},
++                        {"$set": {"coupon_redemption.reconciliation_required": True}}, session=session)
++                    await db.financial_audit.insert_one({"action": "coupon_reservation_reconciliation_required",
++                        "order_kind": channel, "order_id": str(order["_id"]), "coupon_code": order["coupon_redemption"]["code"],
++                        "created_at": now_utc()}, session=session)
++                    return
++                if channel == "grocery":
++                    await _restore_grocery_order_stock(session, order)
++                await orders.update_one({"_id": order["_id"]}, {"$set": {
++                    "status": "cancelled", "payment_status": "cancelled", "updated_at": now_utc()},
++                    "$push": {"status_history": {"status": "cancelled", "at": now_utc(),
++                                                "note": "Coupon payment window expired before payment intent."}}},
++                    session=session)
++                await _transition_coupon(session, order, channel, "reservation_released")
++
++            try:
++                await _run_replacement_transaction(expire)
++            except Exception:
++                logger.exception("Coupon reservation expiry transaction failed for order %s", candidate["_id"])
++
++
+ async def _replacement_expiry_worker():
+     while True:
+         await asyncio.sleep(5)
+         try:
++            await _expire_coupon_reservations()
+             for kind in ("grocery", "restaurant"):
+                 await _expire_due_replacement_offers(kind)
+                 await _process_legacy_replacement_migration(kind)
+@@ -7788,6 +8208,7 @@
+     instructions: str = Field(default="", max_length=300)
+
+ class RestaurantOrderIn(BaseModel):
++    coupon_code: Optional[str] = Field(default=None, pattern=r"^[A-Z0-9][A-Z0-9_-]{2,31}$")
+     restaurant_id: str
+     items: List[RestaurantOrderLineIn] = Field(min_length=1, max_length=100)
+     address_id: Optional[str] = None
+@@ -8003,6 +8424,7 @@
+     items: List[RestaurantOrderLineIn] = Field(default_factory=list, max_length=100)
+
+ class RestaurantQuoteIn(RestaurantCartIn):
++    coupon_code: Optional[str] = Field(default=None, pattern=r"^[A-Z0-9][A-Z0-9_-]{2,31}$")
+     fulfillment: Literal["delivery", "pickup"]
+
+
+@@ -8021,7 +8443,7 @@
+     return float(value)
+
+
+-async def _restaurant_resolve_line(restaurant_id, line, *, session=None):
++async def _restaurant_resolve_line(restaurant_id, line, *, session=None, include_coupon_category=False):
+     if not ObjectId.is_valid(line.menu_item_id):
+         raise HTTPException(409, "Menu item is no longer available")
+     item = await db.restaurant_menu.find_one({"_id": ObjectId(line.menu_item_id), "restaurant_id": restaurant_id}, **({"session": session} if session else {}))
+@@ -8052,21 +8474,33 @@
+     unit = round(price + sum(option["price"] for option in add_ons), 2)
+     return {"menu_item_id": line.menu_item_id, "name": item["name"], "quantity": line.quantity,
+             "unit_price": unit, "line_total": round(unit * line.quantity, 2), "variant": selected,
+-            "add_ons": add_ons, "instructions": line.instructions, "image_url": item.get("image_url")}
+-
+-
+-async def _restaurant_quote(restaurant, lines, fulfillment):
++            "add_ons": add_ons, "instructions": line.instructions, "image_url": item.get("image_url"),
++            **({"category_id": item.get("category")} if include_coupon_category else {})}
++
++
++async def _restaurant_quote(restaurant, lines, fulfillment, *, coupon_code=None, user=None, session=None):
+     if not restaurant.get(f"{fulfillment}_available", True):
+         raise HTTPException(409, f"{fulfillment.capitalize()} is unavailable")
+     if not lines:
+         raise HTTPException(422, "Your restaurant cart is empty")
+     restaurant_id = str(restaurant["_id"])
+-    items = [await _restaurant_resolve_line(restaurant_id, line) for line in lines]
++    items = [await _restaurant_resolve_line(restaurant_id, line, session=session, include_coupon_category=bool(coupon_code))
++             for line in lines]
+     subtotal = sum(item["line_total"] for item in items)
+     if subtotal < float(restaurant.get("min_order", 0)):
+         raise HTTPException(400, f"Minimum order is ₹{restaurant.get('min_order', 0)}")
+     totals = calculate_restaurant_totals(subtotal, float(restaurant.get("delivery_fee", 0)),
+                                          float(restaurant.get("tax_rate", 5)), fulfillment)
++    if coupon_code:
++        coupon = await _grocery_coupon_terms(coupon_code, user, items, restaurant_id, totals,
++                                             session=session, channel="restaurant")
++        # Preserve the configured full-item taxable base. This receipt
++        # breakdown is accounting evidence and does not issue a GST invoice.
++        totals["coupon_invoice_breakdown"] = {"eligible_item_paise": coupon["eligible_item_paise"],
++            "taxable_value": totals["subtotal"], "tax": totals["tax"], "funding_paise": coupon["funding_paise"],
++            "discount_paise": coupon["discount_paise"]}
++        _apply_grocery_coupon(totals, coupon)
++        totals["coupon_invoice_breakdown"]["total"] = totals["total"]
+     snapshot = {"restaurant_id": restaurant_id, "fulfillment": fulfillment,
+                 "items": [{k: v for k, v in item.items() if k != "image_url"} for item in items], **totals}
+     fingerprint = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+@@ -8078,7 +8512,7 @@
+     restaurant = await _restaurant_or_404(body.restaurant_id)
+     if restaurant.get("status") != "approved" or not restaurant.get("available", False):
+         raise HTTPException(409, "Restaurant is not accepting orders")
+-    return await _restaurant_quote(restaurant, body.items, body.fulfillment)
++    return await _restaurant_quote(restaurant, body.items, body.fulfillment, coupon_code=body.coupon_code, user=user)
+
+
+ @api.post("/restaurant/orders/{order_id}/repeat")
+@@ -8253,13 +8687,49 @@
+         if not serviceability["serviceable"]:
+             status_code = 503 if serviceability["status"] == "unconfigured" else 400
+             raise HTTPException(status_code=status_code, detail=serviceability["reason"])
+-    totals = await _restaurant_quote(restaurant, body.items, body.fulfillment)
++    if body.coupon_code:
++        if not body.quote_fingerprint:
++            raise HTTPException(409, "Review the server quote before applying the coupon.")
++        totals = await _restaurant_quote(restaurant, body.items, body.fulfillment, coupon_code=body.coupon_code, user=user)
++        if body.payment_method == "razorpay" and not totals["coupon"]["allow_online"]:
++            raise HTTPException(422, "This coupon is available only for cash payment.")
++    else:
++        totals = await _restaurant_quote(restaurant, body.items, body.fulfillment)
+     if body.quote_fingerprint and body.quote_fingerprint != totals["fingerprint"]:
+         raise HTTPException(409, "Restaurant prices or selections changed. Review the updated checkout total.")
+     item_rows = totals["items"]
+     order={"ref":"FO-"+uuid.uuid4().hex[:10].upper(),"customer_id":user["id"],"restaurant_id":body.restaurant_id,"restaurant_name":restaurant["name"],"restaurant_owner_id":restaurant["owner_id"],"items":item_rows,"subtotal":totals["subtotal"],"delivery_fee":totals["delivery_fee"],"tax":totals["tax"],"total":totals["total"],"currency":"INR","fulfillment":body.fulfillment,"delivery_address":address or "Pickup","contact_name":body.contact_name,"contact_phone":body.contact_phone,"notes":body.notes,"status":"pending_payment" if body.payment_method=="razorpay" else "placed","payment_method":body.payment_method,"payment_status":"pending" if body.payment_method=="razorpay" else ("cod_pending" if body.payment_method=="cod" else "pay_at_pickup_pending"),"idempotency_key":body.idempotency_key,"status_history":[{"status":"pending_payment" if body.payment_method=="razorpay" else "placed","at":now_utc(),"note":"Order created; awaiting restaurant acceptance/payment as applicable."}],"created_at":now_utc(),"updated_at":now_utc()}
+     try:
+-        result=await db.restaurant_orders.insert_one(order); order["_id"]=result.inserted_id
++        if body.coupon_code:
++            order["_id"] = ObjectId()
++
++            async def apply(session):
++                current = await db.restaurants.find_one({"_id": restaurant["_id"], "status": "approved",
++                                                          "available": True}, session=session)
++                if not current:
++                    raise HTTPException(409, "Restaurant no longer accepts this order.")
++                fresh_quote = await _restaurant_quote(current, body.items, body.fulfillment, coupon_code=body.coupon_code,
++                                                       user=user, session=session)
++                if fresh_quote["fingerprint"] != body.quote_fingerprint:
++                    raise HTTPException(409, "Restaurant quote changed. Review the new amount.")
++                # Write to the pricing records read by this transaction so concurrent
++                # catalogue edits cannot race the final coupon/order commit.
++                for item_id in {row["menu_item_id"] for row in fresh_quote["items"]}:
++                    await db.restaurant_menu.update_one({"_id": ObjectId(item_id)},
++                        {"$set": {"coupon_checked_at": now_utc()}}, session=session)
++                await db.restaurants.update_one({"_id": current["_id"]},
++                    {"$set": {"coupon_checked_at": now_utc()}}, session=session)
++                coupon = fresh_quote["coupon"]
++                receipt = _coupon_receipt(coupon, order["_id"], body.payment_method == "razorpay")
++                order.update({"coupon_discount": coupon["discount_paise"] / 100, "coupon_redemption": receipt,
++                              "coupon_invoice_breakdown": fresh_quote["coupon_invoice_breakdown"]})
++                await db.restaurant_orders.insert_one(order, session=session)
++                await _record_grocery_coupon_event(session, order, coupon, receipt["state"])
++
++            await _run_replacement_transaction(apply)
++        else:
++            result = await db.restaurant_orders.insert_one(order)
++            order["_id"] = result.inserted_id
+     except Exception:
+         # Handle concurrent duplicate idempotency-key submissions safely.
+         prior=await db.restaurant_orders.find_one({"customer_id":user["id"],"idempotency_key":body.idempotency_key})
+@@ -8532,6 +9002,19 @@
+                      "$push": {"status_history": {"status": body.status, "at": status_at, "note": body.note}}}
+     if body.status == "preparing":
+         await _start_replacement_protected_stage("restaurant", oid, status_before, status_update)
++    elif status_before == "placed" and body.status in {"rejected", "cancelled"} and order.get("coupon_redemption"):
++        async def status_with_coupon(session):
++            current = await db.restaurant_orders.find_one(status_filter, session=session)
++            if not current:
++                raise HTTPException(409, "Order status changed; refresh before trying again.")
++            await db.restaurant_orders.update_one(status_filter, status_update, session=session)
++            receipt = current.get("coupon_redemption") or {}
++            if (receipt.get("release_unpaid_cancellation")
++                    and current.get("payment_status") in {"cod_pending", "pay_at_pickup_pending"}
++                    and not _coupon_has_payment_evidence(current)):
++                await _transition_coupon(session, current, "restaurant", "released")
++
++        await _run_replacement_transaction(status_with_coupon)
+     else:
+         changed = await db.restaurant_orders.update_one({**status_filter, **replacement_guard}, status_update)
+         if changed.modified_count != 1:
+@@ -8550,6 +9033,28 @@
+     if not order: raise HTTPException(status_code=404,detail="Order not found")
+     if order.get("status") not in {"placed","pending_payment"} or order.get("payment_status")=="paid":
+         raise HTTPException(status_code=409,detail="This order can no longer be cancelled online; contact support")
++    async def cancel(session):
++        fresh = await db.restaurant_orders.find_one({"_id": oid, "customer_id": user["id"]}, session=session)
++        if not fresh or fresh["status"] not in {"placed", "pending_payment"} or fresh.get("payment_status") == "paid":
++            raise HTTPException(409, "This order can no longer be cancelled online.")
++        coupon = fresh.get("coupon_redemption") or {}
++        if coupon.get("state") == "reserved" and fresh.get("razorpay_intent_state"):
++            raise HTTPException(409, "An online coupon payment requires reconciliation before cancellation.")
++        changed = await db.restaurant_orders.update_one({"_id": oid, "status": fresh["status"]},
++            {"$set": {"status": "cancelled", "updated_at": now_utc()}, "$unset": {"delivery_location": ""},
++             "$push": {"status_history": {"status": "cancelled", "at": now_utc(), "note": "Cancelled by customer"}}},
++            session=session)
++        if changed.modified_count != 1:
++            raise HTTPException(409, "Order changed while cancelling.")
++        if coupon.get("state") == "reserved":
++            await _transition_coupon(session, fresh, "restaurant", "reservation_released")
++        elif (coupon.get("release_unpaid_cancellation") and fresh.get("payment_status") in {"cod_pending", "pay_at_pickup_pending"}
++              and not _coupon_has_payment_evidence(fresh)):
++            await _transition_coupon(session, fresh, "restaurant", "released")
++        return doc_out(await db.restaurant_orders.find_one({"_id": oid}, session=session))
++
++    if order.get("coupon_redemption"):
++        return await _run_replacement_transaction(cancel)
+     result = await db.restaurant_orders.update_one(
+         {"_id": oid, "customer_id": user["id"], "status": order["status"], "payment_status": order.get("payment_status")},
+         {"$set": {"status":"cancelled", "updated_at": now_utc()}, "$unset":{"delivery_location":""},
+@@ -8574,6 +9079,8 @@
+         raise HTTPException(status_code=503,detail="Online payments are not configured. Use COD or pickup payment if the restaurant supports it.")
+     if order.get("payment_method")!="razorpay" or order.get("payment_status")!="pending" or order.get("status")!="pending_payment":
+         raise HTTPException(status_code=409,detail="Order is not awaiting online payment")
++    if order.get("coupon_redemption"):
++        _check_coupon_payment_deadline(order)
+     # Reuse an already-created gateway order for safe client retries rather than
+     # creating a second payable gateway order for the same COME-IN order.
+     existing = await db.restaurant_payments.find_one({"order_id":str(oid),"customer_id":user["id"],"gateway":"razorpay","status":{"$in":["created","failed","verification_failed"]}})
+@@ -8604,6 +9111,8 @@
+     if not order: raise HTTPException(status_code=404,detail="Order not found")
+     if order.get("payment_status") not in {"failed","pending"} or order.get("payment_method")!="razorpay" or order.get("status")!="pending_payment":
+         raise HTTPException(status_code=409,detail="This order is not eligible for online payment retry")
++    if order.get("coupon_redemption"):
++        _check_coupon_payment_deadline(order)
+     if not _razorpay_settings(required=False):
+         raise HTTPException(status_code=503,detail="Online payment is not configured")
+     result = await db.restaurant_orders.update_one(
+@@ -8699,6 +9208,8 @@
+             )
+             if changed.modified_count != 1:
+                 raise HTTPException(status_code=409, detail="Concurrent restaurant order update requires reconciliation")
++            if order.get("coupon_redemption"):
++                await _transition_coupon(session, order, "restaurant", "captured")
+         elif order.get("payment_status") != "paid":
+             # A genuine late capture cannot reopen a cancelled/refused order.
+             changed = await db.restaurant_orders.update_one(
+@@ -8885,6 +9396,8 @@
+         # atomic with payment/order status to prevent partial financial writes.
+         if result["record_reversal"]:
+             await _record_refund_reversal(order, "restaurant", refund_id, session=session)
++        if order.get("coupon_redemption") and result["status"] != "refund_reconciliation_required" and effective_status in {"processed", "refunded"}:
++            await _coupon_confirmed_refund(session, order, "restaurant", refund_id, full=result["status"] == "refunded", payment=payment)
+         return result
+     try:
+         return await run_transaction(client, apply)
+@@ -9900,6 +10413,8 @@
+             raise HTTPException(status_code=409, detail="Refund order state changed concurrently")
+         if state == "refunded" and completed_refund_id:
+             await _record_refund_reversal(order, "restaurant", completed_refund_id, session=session)
++            if order.get("coupon_redemption"):
++                await _coupon_confirmed_refund(session, order, "restaurant", completed_refund_id, full=True, payment=payment)
+
+     try:
+         await run_transaction(client, persist)
+@@ -10216,6 +10731,7 @@
+     for collection in (db.orders, db.restaurant_orders):
+         await collection.create_index("replacements.active_offer.expires_at", sparse=True)
+         await collection.create_index("replacements.legacy_migration.next_attempt_at", sparse=True)
++        await collection.create_index("coupon_redemption.reservation_expires_at", sparse=True)
+     app.state.replacement_expiry_worker = asyncio.create_task(_replacement_expiry_worker())
+
+
+@@ -10501,6 +11017,8 @@
+             "event": "provider_state", "refund_id": refund_id, "state": state, "at": now_utc()}}}, session=session)
+         if state == "refunded":
+             await _record_refund_reversal(order, "grocery", refund_id, session=session)
++        if order.get("coupon_redemption") and refunds is not None and refunds[refund_id]["status"] in {"processed", "refunded"}:
++            await _coupon_confirmed_refund(session, order, "grocery", refund_id, full=state == "refunded", payment=payment)
+         return {"refund_status": state}
+     try:
+         return await run_transaction(client, apply)
+@@ -10639,6 +11157,8 @@
+     oid, order = await _grocery_online_order(order_id, user)
+     if order.get("payment_status") != "razorpay_pending" or order.get("status") != "pending_payment":
+         raise HTTPException(status_code=409, detail="Order is not awaiting online payment")
++    if order.get("coupon_redemption"):
++        _check_coupon_payment_deadline(order)
+     expires = order.get("payment_expires_at")
+     if expires and expires.tzinfo is None:
+         expires = expires.replace(tzinfo=timezone.utc)
+@@ -10712,6 +11232,8 @@
+             )
+             if order_update.modified_count != 1:
+                 raise HTTPException(status_code=409, detail="Order state changed while payment was recorded")
++            if order.get("coupon_redemption"):
++                await _transition_coupon(session, order, "grocery", "captured")
+             notify_id = order.get("customer_id")
+         elif order.get("payment_status") != "paid":
+             await db.orders.update_one(
+--- a/backend/tests/test_task9_coupon_checkout.py
++++ b/backend/tests/test_task9_coupon_checkout.py
+@@ -327,7 +327,9 @@
+                 plain = await post("/restaurant/cart/quote", quote_payload, "first")
+                 injected = await post("/restaurant/cart/quote", {**quote_payload, "coupon_code": "PERCENT",
+                                                                     "coupon_discount": 99}, "first")
+-                assert plain.status_code == 200 and injected.json() == plain.json()
++                assert plain.status_code == 200
++                # A Grocery coupon submitted to Restaurant now fails explicitly.
++                assert injected.status_code == 409
+                 assert plain.json()["total"] == 125
+
+                 await db.shops.update_one({"_id": shop}, {
+@@ -347,6 +349,219 @@
+                 assert placed_pickup.json()["total"] == 50
+                 assert placed_pickup.json()["coupon_redemption"]["discount_paise"] == 5000
+
++
++                async def activate_new(code, conditions, **settings):
++                    saved = await post("/admin/financial/promotion-drafts", {
++                        **draft, "name": code, "budget_paise": 20000, "max_redemptions": 4, **conditions,
++                    }, "admin")
++                    assert saved.status_code == 200, saved.text
++                    draft_id = saved.json()["id"]
++                    path = f"/admin/financial/promotion-drafts/{draft_id}/activate-coupon"
++                    body = {**activation, "code": code, "channel": "grocery", **settings}
++                    return draft_id, path, body
++
++                seller_id = ObjectId()
++                await db.users.insert_one({"_id": seller_id, "role": "shopkeeper", "email": "seller@fixture.example"})
++                auth["seller"] = {"Authorization": "Bearer " + server.create_access_token(
++                    str(seller_id), "shopkeeper", "seller@fixture.example")}
++                await db.shops.update_one({"_id": shop}, {"$set": {"owner_id": str(seller_id)}})
++                seller_draft, seller_path, seller_body = await activate_new("SHOPCOUPON", {
++                    "shop_ids": [str(shop)], "funding_allocation_basis_points": {"seller": 10000},
++                })
++                assert (await post(seller_path, seller_body, "admin")).status_code == 409
++                consent = f"/seller/financial/promotion-drafts/{seller_draft}/authorize-coupon-funding/{shop}"
++                assert (await post(consent, {}, "first")).status_code == 403
++                assert (await post(consent, {}, "seller")).status_code == 200
++                assert (await post(consent, {}, "seller")).status_code == 200
++                assert await db.financial_audit.count_documents({"action": "coupon_shop_funding_authorized"}) == 1
++                shop_cap = f"/api/seller/financial/coupon-budget/{shop}"
++                caps = {"budget_paise": 2000, "redemption_limit": 1}
++                assert (await http.put(shop_cap, json=caps, headers=auth["first"])).status_code == 403
++                assert (await http.put(shop_cap, json=caps, headers=auth["seller"])).status_code == 200
++                assert (await post(seller_path, seller_body, "admin")).status_code == 200
++                shop_quote = await post("/grocery/quotes", {"items": items(0), "coupon_code": "SHOPCOUPON"}, "first")
++                shop_order = await post("/orders", {**payload, "payment_method": "cod",
++                    "idempotency_key": "coupon-shop-order-fixture", "quote_token": shop_quote.json()["quote_token"]}, "first")
++                assert shop_order.status_code == 200, shop_order.text
++                assert shop_order.json()["coupon_redemption"]["funding_paise"] == {"seller": 2000}
++                cod_id = shop_order.json()["id"]
++                cod_path = f"/api/admin/financial/coupons/grocery/{cod_id}/cod-refund-basis"
++                assert (await http.get(cod_path, headers=auth["admin"])).json()["status"] == "cash_collection_unverified"
++                await db.orders.update_one({"_id": ObjectId(cod_id)}, {"$set": {"payment_status": "cash_collected",
++                    "cash_collection_confirmed_by": str(seller_id), "cash_collection_confirmed_at": now}})
++                await db.financial_audit.insert_one({"action": "manual_cash_collection_confirmed", "order_kind": "grocery",
++                    "order_id": cod_id, "actor_id": str(seller_id), "created_at": now,
++                    "order_total_at_confirmation": shop_order.json()["total"]})
++                verified = (await http.get(cod_path, headers=auth["admin"])).json()
++                assert verified == {"status": "pending_refund_review", "verified_cash_paise": 10900, "excluded_coupon_paise": 2000}
++                await db.orders.update_one({"_id": ObjectId(cod_id)}, {"$set": {"payment_status": "cod_pending"},
++                    "$unset": {"cash_collection_confirmed_at": "", "cash_collection_confirmed_by": ""}})
++
++                assert await db.financial_audit.count_documents({"coupon_code": "SHOPCOUPON", "funding_parties.seller": str(shop)}) == 1
++                assert (await http.put(shop_cap, json={**caps, "budget_paise": 1999}, headers=auth["seller"])).status_code == 409
++                shop_draft_2, shop_path_2, shop_body_2 = await activate_new("SHOPSECOND", {
++                    "shop_ids": [str(shop)], "funding_allocation_basis_points": {"seller": 10000},
++                })
++                consent_2 = f"/seller/financial/promotion-drafts/{shop_draft_2}/authorize-coupon-funding/{shop}"
++                assert (await post(consent_2, {}, "seller")).status_code == 200
++                assert (await post(shop_path_2, shop_body_2, "admin")).status_code == 200
++                shop_quote_2 = await post("/grocery/quotes", {"items": items(1), "coupon_code": "SHOPSECOND"}, "second")
++                assert (await post("/orders", {**payload, "payment_method": "cod",
++                    "idempotency_key": "coupon-shop-second-fixture", "quote_token": shop_quote_2.json()["quote_token"]}, "second")).status_code == 409
++                assert (await db.financial_policy_drafts.find_one({"_id": "coupon:SHOPSECOND"}))["spent_paise"] == 0
++
++                ledger_path = "/api/admin/financial/coupons/SHOPCOUPON/funding-ledger"
++                assert (await http.get(ledger_path, headers=auth["first"])).status_code == 403
++                assert (await post(f"/orders/{shop_order.json()['id']}/cancel", {}, "first")).status_code == 200
++                ledger = (await http.get(ledger_path, headers=auth["admin"])).json()
++                assert {row["event"] for row in ledger} == {"spent", "released"}
++                assert all(row["funding_paise"] == {"seller": 2000} for row in ledger)
++                assert (await db.financial_policy_drafts.find_one({"_id": f"coupon-shop-budget:{shop}"}))["spent_paise"] == 0
++
++
++                _, rest_path, rest_body = await activate_new("RESTBRAND", {
++                    "kind": "restaurant", "restaurant_ids": [restaurant_id], "product_ids": [item_id],
++                    "category_ids": ["Meals"], "funding_allocation_basis_points": {"advertiser": 10000},
++                }, channel="restaurant", brand_id="fixture-brand", brand_authorization_reference="fixture authorization")
++                assert (await post(rest_path, {**rest_body, "brand_id": None}, "admin")).status_code == 422
++                assert (await post(rest_path, rest_body, "admin")).status_code == 200
++                rest_coupon_payload = {**quote_payload, "fulfillment": "pickup", "coupon_code": "RESTBRAND"}
++                assert (await post("/restaurant/cart/quote", rest_coupon_payload, "first")).status_code == 409
++                await db.restaurant_menu.update_one({"_id": ObjectId(item_id)}, {"$set": {"category": "Meals"}})
++                other_item = str((await db.restaurant_menu.insert_one({
++                    "restaurant_id": restaurant_id, "name": "Side", "category": "Sides", "price": 25, "available": True,
++                })).inserted_id)
++                rest_coupon_payload["items"] = [*quote_payload["items"], {"menu_item_id": other_item, "quantity": 1}]
++                quoted = await post("/restaurant/cart/quote", rest_coupon_payload, "first")
++                assert quoted.status_code == 200, quoted.text
++                priced = quoted.json()
++                assert priced["total"] == 117.5 and priced["tax"] == 12.5 and priced["coupon"]["discount_paise"] == 2000
++                assert priced["coupon"]["item_discount_paise"] == {"0": 2000}
++                rest_order_payload = {**rest_coupon_payload, "payment_method": "pickup", "contact_name": "Fixture buyer",
++                    "contact_phone": "5550100197", "quote_fingerprint": priced["fingerprint"], "idempotency_key": "coupon-restaurant-1"}
++                await db.restaurants.update_one({"_id": ObjectId(restaurant_id)}, {"$set": {"name": "Fixture kitchen", "owner_id": str(seller_id)}})
++                assert (await post("/restaurant/orders", {**rest_order_payload, "quote_fingerprint": "0" * 64}, "first")).status_code == 409
++                ordered = await post("/restaurant/orders", {**rest_order_payload, "tax": 0, "total": 1}, "first")
++                assert ordered.status_code == 200, ordered.text
++                rorder = ordered.json()
++                assert rorder["coupon_invoice_breakdown"] == priced["coupon_invoice_breakdown"]
++                assert rorder["coupon_redemption"]["funding_paise"] == {"advertiser": 2000}
++                assert (await post("/restaurant/orders", rest_order_payload, "first")).json()["id"] == rorder["id"]
++                assert (await http.get("/api/admin/financial/grocery-coupons/RESTBRAND/reconciliation", headers=auth["admin"])).json()["status"] == "balanced"
++
++                _, fixed_path, fixed_body = await activate_new("RESTFIXED", {
++                    "kind": "restaurant", "restaurant_ids": [restaurant_id],
++                    "funding_allocation_basis_points": {"advertiser": 5000, "come_in": 5000},
++                }, channel="restaurant", allow_online=True, brand_id="fixture-brand",
++                   brand_authorization_reference="fixture fixed authorization", brand_fixed_contribution_paise=501)
++                assert (await post(fixed_path, fixed_body, "admin")).status_code == 200
++                rest_fixed = {**rest_coupon_payload, "coupon_code": "RESTFIXED"}
++                fixed_quote = await post("/restaurant/cart/quote", rest_fixed, "second")
++                assert fixed_quote.json()["coupon"]["funding_paise"] == {"advertiser": 501, "come_in": 1499}
++                await db.restaurants.update_one({"_id": ObjectId(restaurant_id)}, {"$set": {"payment_methods": ["cod", "pickup", "razorpay"]}})
++                with monkeypatch.context() as fixture:
++                    fixture.setattr(server, "_razorpay_settings", lambda **kwargs: object())
++                    ordered_online = await post("/restaurant/orders", {
++                        **rest_order_payload, "coupon_code": "RESTFIXED", "payment_method": "razorpay",
++                        "quote_fingerprint": fixed_quote.json()["fingerprint"], "idempotency_key": "coupon-restaurant-online",
++                    }, "second")
++                assert ordered_online.status_code == 200, ordered_online.text
++                rest_pending = ordered_online.json()
++                assert rest_pending["coupon_redemption"]["state"] == "reserved"
++                rest_oid = ObjectId(rest_pending["id"])
++                rest_payment = {"_id": ObjectId(), "order_id": rest_pending["id"], "customer_id": rest_pending["customer_id"],
++                                "amount": rest_pending["total"], "currency": "INR", "status": "created"}
++                await db.restaurant_payments.insert_one(rest_payment)
++                await server._mark_restaurant_payment_failed(rest_payment["_id"], rest_oid)
++                assert (await db.restaurant_orders.find_one({"_id": rest_oid}))["coupon_redemption"]["state"] == "reserved"
++                rest_paid = await server._commit_restaurant_capture(rest_oid, rest_payment, "pay_rest_coupon_fixture", "offline capture")
++                assert rest_paid["coupon_redemption"]["state"] == "spent"
++                await server._mark_restaurant_payment_failed(rest_payment["_id"], rest_oid)
++                assert (await db.restaurant_orders.find_one({"_id": rest_oid}))["payment_status"] == "paid"
++
++
++                _, mixed_path, mixed_body = await activate_new("MIXONLINE", {
++                    "funding_allocation_basis_points": {"advertiser": 6000, "come_in": 4000}, "max_redemptions": 1,
++                }, allow_online=True, restore_confirmed_full_refund=True, restore_confirmed_partial_refund=True, brand_id="fixture-brand",
++                   brand_authorization_reference="fixture mixed authorization")
++                assert (await post(mixed_path, mixed_body, "admin")).status_code == 200
++
++                async def online(actor, index, key):
++                    quoted = await post("/grocery/quotes", {"items": items(index) + items(1 - index), "coupon_code": "MIXONLINE"}, actor)
++                    if quoted.status_code != 200:
++                        return quoted
++                    with monkeypatch.context() as fixture:
++                        fixture.setattr(server, "_grocery_razorpay_keys", lambda: ("fixture-key", "fixture-secret"))
++                        return await post("/orders", {**payload, "payment_method": "online_razorpay",
++                            "idempotency_key": key, "quote_token": quoted.json()["quote_token"]}, actor)
++
++                results = await asyncio.gather(online("first", 0, "coupon-online-fixture-1"),
++                                               online("second", 1, "coupon-online-fixture-2"))
++                assert sorted(response.status_code for response in results) == [200, 409]
++                pending = next(r.json() for r in results if r.status_code == 200)
++                oid = ObjectId(pending["id"])
++                coupon = pending["coupon_redemption"]
++                assert coupon["state"] == "reserved" and coupon["funding_paise"] == {"advertiser": 1200, "come_in": 800}
++                assert (await db.financial_policy_drafts.find_one({"_id": "coupon:MIXONLINE"}))["spent_paise"] == 0
++                await db.orders.update_one({"_id": oid}, {"$set": {"razorpay_intent_state": "ready",
++                    "coupon_redemption.reservation_expires_at": server.now_utc() - timedelta(seconds=1)}})
++                await server._expire_coupon_reservations()
++                assert (await db.orders.find_one({"_id": oid}))["coupon_redemption"]["reconciliation_required"] is True
++                pay = {"_id": ObjectId(), "order_id": pending["id"], "customer_id": pending["customer_id"],
++                       "gateway_order_id": "order_coupon_fixture", "amount": pending["total"], "status": "created",
++                       "gateway": "razorpay", "currency": "INR"}
++                await db.grocery_payments.insert_one(pay)
++                with monkeypatch.context() as failure:
++                    record = server._record_grocery_coupon_event
++                    async def fail_capture(*args, **kwargs):
++                        await record(*args, **kwargs)
++                        raise RuntimeError("injected coupon capture rollback")
++                    failure.setattr(server, "_record_grocery_coupon_event", fail_capture)
++                    from fastapi import HTTPException
++                    with pytest.raises(HTTPException) as rejected:
++                        await server._mark_grocery_paid(oid, pay, "pay_coupon_fixture", "offline fixture")
++                    assert rejected.value.status_code == 503
++                assert (await db.grocery_payments.find_one({"_id": pay["_id"]}))["status"] == "created"
++                assert (await db.orders.find_one({"_id": oid}))["coupon_redemption"]["state"] == "reserved"
++                for _ in range(2):
++                    paid = await server._mark_grocery_paid(oid, pay, "pay_coupon_fixture", "offline fixture")
++                    assert paid["coupon_redemption"]["state"] == "spent"
++                assert await db.financial_audit.count_documents({"coupon_code": "MIXONLINE", "event": "captured"}) == 1
++
++                # Provider fixtures carry verified cash amount, never the coupon benefit.
++                await db.orders.update_one({"_id": oid}, {"$set": {"status": "cancelled"}})
++                net_paise = round(pending["total"] * 100)
++                for _ in range(2):
++                    await server._apply_grocery_refund_transactionally(pay["_id"], oid, "refund_part", 9000, "processed")
++                assert await db.financial_audit.count_documents({"action": "coupon_refund_review", "refund_id": "refund_part"}) == 1
++                partial_path = f"/admin/financial/coupons/grocery/{oid}/partial-restoration"
++                allocation = {"refund_id": "refund_part", "original_line_indexes": [0]}
++                assert (await post(partial_path, allocation, "first")).status_code == 403
++                assert (await post(partial_path, {**allocation, "refund_id": "unknown"}, "admin")).status_code == 409
++                partials = await asyncio.gather(*(post(partial_path, allocation, "admin") for _ in range(2)))
++                assert all(r.status_code == 200 and r.json()["restored_funding_paise"] == {"advertiser": 600, "come_in": 400}
++                           and r.json()["customer_cash_change_paise"] == 0 for r in partials)
++                assert (await post(partial_path, {**allocation, "original_line_indexes": [1]}, "admin")).status_code == 409
++                mix_recon = "/api/admin/financial/grocery-coupons/MIXONLINE/reconciliation"
++                assert (await http.get(mix_recon, headers=auth["admin"])).json()["status"] == "balanced"
++                assert await db.financial_audit.count_documents({"coupon_code": "MIXONLINE", "event": "partially_released"}) == 1
++
++                assert (await db.orders.find_one({"_id": oid}))["coupon_redemption"]["state"] == "spent"
++                for _ in range(2):
++                    await server._apply_grocery_refund_transactionally(pay["_id"], oid, "refund_full_remainder", net_paise - 9000, "processed")
++                assert (await db.orders.find_one({"_id": oid}))["coupon_redemption"]["state"] == "released"
++                assert await db.financial_audit.count_documents({"coupon_code": "MIXONLINE", "event": "released"}) == 1
++                assert (await db.financial_policy_drafts.find_one({"_id": "coupon:MIXONLINE"}))["spent_paise"] == 0
++                assert (await http.get(mix_recon, headers=auth["admin"])).json()["status"] == "balanced"
++                expired = await online("first", 0, "coupon-expiry-fixture")
++                assert expired.status_code == 200, expired.text
++                expired_id = ObjectId(expired.json()["id"])
++                await db.orders.update_one({"_id": expired_id}, {
++                    "$set": {"coupon_redemption.reservation_expires_at": server.now_utc() - timedelta(seconds=1)},
++                })
++                await asyncio.gather(server._expire_coupon_reservations(), server._expire_coupon_reservations())
++                assert (await db.orders.find_one({"_id": expired_id}))["coupon_redemption"]["state"] == "released"
++                assert await db.financial_audit.count_documents({"coupon_code": "MIXONLINE", "event": "reservation_released"}) == 1
+         finally:
+             await client.drop_database(db.name)
+             client.close()
+--- a/frontend/app/admin.tsx
++++ b/frontend/app/admin.tsx
+@@ -737,7 +737,11 @@
+   const [draft, setDraft] = useState("");
+   const [revision, setRevision] = useState<string | null>(null);
+   const [revisionReason, setRevisionReason] = useState("");
+-  const [campaigns, setCampaigns] = useState<{ id: string; activation: { code: string }; status: string; spent_paise: number; budget_paise: number; redemptions: number; max_redemptions: number; per_customer_limit: number; expires_at: string; funding_allocation_basis_points: { come_in?: number } }[]>([]);
++  const [campaigns, setCampaigns] = useState<{ id: string; activation: { code: string; brand_fixed_contribution_paise?: number }; status: string; spent_paise: number; reserved_paise?: number; reservations?: number; budget_paise: number; redemptions: number; max_redemptions: number; per_customer_limit: number; expires_at: string; funding_allocation_basis_points: Record<string, number> }[]>([]);
++  const [fundingEvents, setFundingEvents] = useState<{ id: string; order_id: string; action: string; funding_paise: Record<string, number>; settlement_status?: string }[]>([]);
++  const [refundMode, setRefundMode] = useState<"grocery" | "restaurant">("grocery");
++  const [refundOrderId, setRefundOrderId] = useState("");
++  const [refundProof, setRefundProof] = useState("");
+   const [campaignReason, setCampaignReason] = useState("");
+   const [activation, setActivation] = useState("");
+   const [notice, setNotice] = useState("");
+@@ -781,13 +785,21 @@
+       {campaigns.length ? <TextInput accessibilityLabel="Coupon campaign change reason" value={campaignReason}
+         onChangeText={setCampaignReason} placeholder="Reason for changing campaign status" style={{ color: colors.onSurface }} /> : null}
+       {campaigns.map((campaign) => <View key={campaign.id}>
+-        <Text style={styles.cardMeta}>{campaign.activation.code} · {campaign.status} · ₹{(campaign.spent_paise / 100).toFixed(2)} of ₹{(campaign.budget_paise / 100).toFixed(2)} spent · ₹{((campaign.budget_paise - campaign.spent_paise) / 100).toFixed(2)} remaining · {campaign.redemptions}/{campaign.max_redemptions} redeemed · {campaign.per_customer_limit} per customer · expires {new Date(campaign.expires_at).toLocaleString()}</Text>
+-        <Text style={styles.cardMeta}>COME-IN funding {(campaign.funding_allocation_basis_points.come_in ?? 0) / 100}%</Text>
++        <Text style={styles.cardMeta}>{campaign.activation.code} · {campaign.status} · ₹{(campaign.spent_paise / 100).toFixed(2)} of ₹{(campaign.budget_paise / 100).toFixed(2)} spent · ₹{((campaign.budget_paise - campaign.spent_paise - (campaign.reserved_paise ?? 0)) / 100).toFixed(2)} remaining · {campaign.redemptions}/{campaign.max_redemptions} redeemed · {campaign.reservations ?? 0} reserved · {campaign.per_customer_limit} per customer · expires {new Date(campaign.expires_at).toLocaleString()}</Text>
++        <Text style={styles.cardMeta}>{campaign.activation.brand_fixed_contribution_paise
++          ? `Brand ₹${(campaign.activation.brand_fixed_contribution_paise / 100).toFixed(2)} · COME-IN covers the balance`
++          : Object.entries(campaign.funding_allocation_basis_points).map(([key, value]) =>
++            `${key === "come_in" ? "COME-IN" : key === "seller" ? "Shop" : "Brand"} ${value / 100}%`).join(" · ")}</Text>
+         <ActionBtn label={`Reconcile ${campaign.activation.code}`} onPress={async () => {
+           try {
+-            const result = await api.get<{ status: string; receipt_paise: number; audit_released_paise: number; unmatched_audit_orders: number; refund_review_orders: number }>(`/admin/financial/grocery-coupons/${campaign.activation.code}/reconciliation`);
+-            setNotice(`${campaign.activation.code}: ${result.status.replaceAll("_", " ")} · ₹${(result.receipt_paise / 100).toFixed(2)} in active receipts · ₹${(result.audit_released_paise / 100).toFixed(2)} released · ${result.unmatched_audit_orders} unmatched · ${result.refund_review_orders} refund reviews`);
++            const result = await api.get<{ status: string; receipt_paise: number; audit_released_paise: number; unmatched_audit_orders: number; refund_review_orders: number; payment_review_orders: number }>(`/admin/financial/grocery-coupons/${campaign.activation.code}/reconciliation`);
++            setNotice(`${campaign.activation.code}: ${result.status.replaceAll("_", " ")} · ₹${(result.receipt_paise / 100).toFixed(2)} in active receipts · ₹${(result.audit_released_paise / 100).toFixed(2)} released · ${result.unmatched_audit_orders} unmatched · ${result.refund_review_orders} refund reviews · ${result.payment_review_orders} payment reviews`);
+           } catch (error: any) { setNotice(error?.message || "Could not reconcile campaign."); }
++        }} />
++        <ActionBtn label={`Load funding events for ${campaign.activation.code}`} onPress={async () => {
++          try {
++            setFundingEvents(await api.get<typeof fundingEvents>(`/admin/financial/coupons/${campaign.activation.code}/funding-ledger`));
++          } catch (error: any) { setNotice(error?.message || "Could not load funding events."); }
+         }} />
+         {campaign.status !== "closed" ? (campaign.status === "active" ? ["paused", "closed"] : ["active", "closed"]).map((status) =>
+           <ActionBtn key={status} label={`Set ${campaign.activation.code} ${status}`} onPress={async () => {
+@@ -798,7 +810,30 @@
+             } catch (error: any) { setNotice(error?.message || "Could not update coupon campaign."); }
+           }} />) : null}
+       </View>)}
+-      <Text style={styles.cardMeta}>To activate a supported Grocery cash coupon, enter JSON with code, customer_scope, customer_ids and release_unpaid_cancellation.</Text>
++      {fundingEvents.map((event) => <Text key={event.id} style={styles.cardMeta}>
++        {event.order_id} · {event.action.replaceAll("_", " ")} · {event.settlement_status?.replaceAll("_", " ")} · {Object.entries(event.funding_paise).map(([source, amount]) => `${source} ₹${(amount / 100).toFixed(2)}`).join(" · ")}
++      </Text>)}
++      <Text style={styles.cardMeta}>Coupon refund accounting</Text>
++      <ActionBtn label={`Order mode · ${refundMode}`} onPress={() => setRefundMode(refundMode === "grocery" ? "restaurant" : "grocery")} />
++      <TextInput accessibilityLabel="Coupon refund order ID" placeholder="Order ID" value={refundOrderId} onChangeText={setRefundOrderId}
++        style={{ color: colors.onSurface }} />
++      <ActionBtn label="Check verified COD cash basis" onPress={async () => {
++        try {
++          const result = await api.get<{ status: string; verified_cash_paise: number | null; excluded_coupon_paise: number }>(
++            `/admin/financial/coupons/${refundMode}/${encodeURIComponent(refundOrderId.trim())}/cod-refund-basis`);
++          setNotice(`${result.status.replaceAll("_", " ")} · Verified cash ${result.verified_cash_paise === null ? "unavailable" : `₹${(result.verified_cash_paise / 100).toFixed(2)}`} · Coupon excluded ₹${(result.excluded_coupon_paise / 100).toFixed(2)}`);
++        } catch (error: any) { setNotice(error?.message || "Could not verify the cash basis."); }
++      }} />
++      <TextInput accessibilityLabel="Coupon partial refund evidence JSON" placeholder="Refund ID and original line indexes as JSON"
++        value={refundProof} onChangeText={setRefundProof} multiline style={{ color: colors.onSurface }} />
++      <ActionBtn label="Reconcile verified partial refund funding" onPress={async () => {
++        try {
++          const result = await api.post<{ restored_budget_paise: number }>(
++            `/admin/financial/coupons/${refundMode}/${encodeURIComponent(refundOrderId.trim())}/partial-restoration`, JSON.parse(refundProof));
++          setNotice(`Coupon budget restored ₹${(result.restored_budget_paise / 100).toFixed(2)}. Customer cash is unchanged.`);
++        } catch (error: any) { setNotice(error?.message || "Could not reconcile the partial refund."); }
++      }} />
++      <Text style={styles.cardMeta}>Enter activation JSON with code, customer_scope, customer_ids and release_unpaid_cancellation. Include channel (grocery or restaurant) for expanded campaigns and allow_online only where enabled. Brand campaigns require brand_id and brand_authorization_reference.</Text>
+       <TextInput accessibilityLabel="Grocery coupon activation JSON" multiline value={activation} onChangeText={setActivation} style={{ color: colors.onSurface }} />
+       {rows.map((row) => <View key={row.id}>
+         <Text style={styles.cardMeta}>{row.name} · {row.kind} · ₹{(row.budget_paise / 100).toFixed(2)} budget</Text>
+@@ -811,8 +846,10 @@
+         ) : null}
+         {!row.superseded_by ? <ActionBtn label={`Activate Grocery coupon for ${row.name}`} onPress={async () => {
+           try {
+-            const result = await api.post<{ code: string }>(`/admin/financial/promotion-drafts/${row.id}/activate-grocery-coupon`, JSON.parse(activation));
+-            setNotice(`Grocery cash coupon ${result.code} active.`);
++            const payload = JSON.parse(activation);
++            const operation = payload.channel ? "activate-coupon" : "activate-grocery-coupon";
++            const result = await api.post<{ code: string }>(`/admin/financial/promotion-drafts/${row.id}/${operation}`, payload);
++            setNotice(payload.channel ? `Coupon ${result.code} active for ${payload.channel}.` : `Grocery cash coupon ${result.code} active.`);
+           } catch (error: any) { setNotice(error?.message || "Could not activate Grocery coupon."); }
+         }} /> : null}
+       </View>)}
+--- a/frontend/app/restaurant/checkout.tsx
++++ b/frontend/app/restaurant/checkout.tsx
+@@ -11,6 +11,7 @@
+
+ type RestaurantQuote = {
+   fingerprint: string; subtotal: number; tax: number; delivery_fee: number; total: number;
++  coupon?: { code: string; discount_paise: number; funded_by: string; terms: string };
+   items: { name: string; quantity: number; line_total: number; variant?: { name: string }; add_ons: { name: string }[]; instructions: string }[];
+ };
+
+@@ -49,6 +50,8 @@
+   const [busy, setBusy] = useState(false);
+   const [summary, setSummary] = useState<{ mode: 'delivery' | 'pickup'; quote: RestaurantQuote } | null>(null);
+   const [quoteError, setQuoteError] = useState('');
++  const [couponCode, setCouponCode] = useState('');
++  const [appliedCoupon, setAppliedCoupon] = useState('');
+   const submitLock = useRef(false);
+   const [idempotencyKey] = useState(() => `restaurant-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`);
+
+@@ -105,14 +108,14 @@
+     let active = true;
+     void readRestaurantCart().then(lines => {
+       if (!lines.length || !lines.every(line => line.isLive)) throw new Error("Add available restaurant items before checkout.");
+-      return api.post<RestaurantQuote>('/restaurant/cart/quote', { ...restaurantCartPayload(lines), fulfillment });
++      return api.post<RestaurantQuote>('/restaurant/cart/quote', { ...restaurantCartPayload(lines), fulfillment, coupon_code: appliedCoupon || undefined });
+     }).then(quote => {
+       if (active) { setSummary({ mode: fulfillment, quote }); setQuoteError(''); }
+     }).catch((error: { message?: string }) => {
+       if (active) { setSummary(null); setQuoteError(error.message || 'The restaurant total could not be confirmed.'); }
+     });
+     return () => { active = false; };
+-  }, [fulfillment, user]));
++  }, [appliedCoupon, fulfillment, user]));
+
+   async function placeOrder() {
+     if (submitLock.current) return;
+@@ -172,7 +175,7 @@
+         }
+       }
+       const payload = restaurantCartPayload(lines);
+-      const quote = await api.post<RestaurantQuote>('/restaurant/cart/quote', { ...payload, fulfillment });
++      const quote = await api.post<RestaurantQuote>('/restaurant/cart/quote', { ...payload, fulfillment, coupon_code: appliedCoupon || undefined });
+       if (summary?.mode !== fulfillment || quote.fingerprint !== summary.quote.fingerprint) {
+         setSummary({ mode: fulfillment, quote });
+         setNotice('The cart summary has changed. Review the updated total, then confirm your order.');
+@@ -181,6 +184,7 @@
+       const order = await createLiveOrder({
+         ...payload,
+         quote_fingerprint: quote.fingerprint,
++        coupon_code: appliedCoupon || undefined,
+         address_id: fulfillment === 'delivery' && addressId ? addressId : undefined,
+         contact_name: contactName.trim(),
+         contact_phone: contactPhone.trim(),
+@@ -235,9 +239,23 @@
+         {summary?.mode === fulfillment ? <>
+           {summary.quote.items.map((item, index) => <Text key={index} style={rs.muted}>{item.quantity} × {item.name}{item.variant ? ` · ${item.variant.name}` : ""}{item.add_ons.length ? ` · ${item.add_ons.map(addOn => addOn.name).join(", ")}` : ""} · ₹{item.line_total.toFixed(2)}</Text>)}
+           <Text style={rs.muted}>Subtotal ₹{summary.quote.subtotal.toFixed(2)} · Tax ₹{summary.quote.tax.toFixed(2)} · Delivery ₹{summary.quote.delivery_fee.toFixed(2)}</Text>
++          {summary.quote.coupon ? <>
++            <Text style={rs.muted}>Item discount −₹{(summary.quote.coupon.discount_paise / 100).toFixed(2)} · {summary.quote.coupon.funded_by}</Text>
++            <Text style={rs.muted}>{summary.quote.coupon.terms}</Text>
++          </> : null}
+           <Text style={rs.heading}>Total ₹{summary.quote.total.toFixed(2)}</Text>
+         </> : <Text style={rs.muted}>{quoteError || 'Checking current restaurant prices…'}</Text>}
+         <Text style={rs.heading}>Payment</Text>
++        <TextInput accessibilityLabel="Restaurant coupon code" style={rs.input} value={couponCode}
++          autoCapitalize="characters" maxLength={32} placeholder="Coupon code"
++          onChangeText={(value) => setCouponCode(value.toUpperCase())} />
++        <Pressable style={rs.chip} onPress={() => {
++          const code = couponCode.trim();
++          if (code !== appliedCoupon) { setSummary(null); setAppliedCoupon(code); }
++        }}><Text style={rs.chipText}>Apply coupon</Text></Pressable>
++        {appliedCoupon ? <Pressable style={rs.chip} onPress={() => {
++          setSummary(null); setCouponCode(''); setAppliedCoupon('');
++        }}><Text style={rs.chipText}>Remove coupon</Text></Pressable> : null}
+         {restaurantPaymentMethods.includes('cod') ? <Pressable style={[rs.chip,paymentMethod==='cod'&&rs.chipActive]} onPress={()=>setPaymentMethod('cod')}><Text style={[rs.chipText,paymentMethod==='cod'&&rs.chipTextActive]}>Cash on Delivery</Text></Pressable> : null}
+         {fulfillment==='pickup' && restaurantPaymentMethods.includes('pickup') ? <Pressable style={[rs.chip,paymentMethod==='pickup'&&rs.chipActive]} onPress={()=>setPaymentMethod('pickup')}><Text style={[rs.chipText,paymentMethod==='pickup'&&rs.chipTextActive]}>Pay at Pickup</Text></Pressable> : null}
+         {onlineEnabled && restaurantPaymentMethods.includes('razorpay') ? <Pressable style={[rs.chip,paymentMethod==='razorpay'&&rs.chipActive]} onPress={()=>setPaymentMethod('razorpay')}><Text style={[rs.chipText,paymentMethod==='razorpay'&&rs.chipTextActive]}>Pay online with Razorpay</Text></Pressable> : null}
+--- a/frontend/app/restaurant/orders/[id].tsx
++++ b/frontend/app/restaurant/orders/[id].tsx
+@@ -6,5 +6,10 @@
+ import { api } from '@/src/lib/api';
+ import { RestaurantPage, rs } from '@/src/restaurant/RestaurantPage';
+ import { restaurantTheme as t } from '@/src/restaurant/theme';
+-type Order=Omit<ReplacementOrder, 'items'>&{id:string;ref:string;restaurant_id:string;restaurant_name:string;status:string;payment_status:string;payment_method?:string;refund_status?:string;total:number;created_at:string;items:any[];status_history:any[];delivery_address:string;fulfillment:string};
+-export default function RestaurantOrderDetail(){const {id}=useLocalSearchParams<{id:string}>();const router=useRouter();const [order,setOrder]=useState<Order|null>(null);const [loading,setLoading]=useState(true);const [message,setMessage]=useState('');const [rating,setRating]=useState(5);const [comment,setComment]=useState('');const load=useCallback(()=>{setLoading(true);return api.get<Order[]>('/restaurant/orders/mine').then(rows=>setOrder(rows.find(o=>o.id===id)||null)).catch((e:any)=>setMessage(e?.message||'Sign in to view this order.')).finally(()=>setLoading(false))},[id]);useFocusEffect(useCallback(()=>{load()},[load]));async function cancel(){try{const updated=await api.post<Order>(`/restaurant/orders/${id}/cancel`,{});setOrder(updated);setMessage('Cancellation saved.')}catch(e:any){setMessage(e?.message||'This order can no longer be cancelled online.')}}async function review(){if(!order)return;try{const r=await api.post(`/restaurants/${order.restaurant_id}/reviews`,{rating,comment});setMessage(`Review saved. Updated restaurant rating: ${(r as any).rating}`)}catch(e:any){setMessage(e?.message||'Review could not be saved. Only delivered orders can be reviewed.')}}return <RestaurantPage title="Order tracking" subtitle="Persistent order status · no GPS tracking is available unless a delivery provider is connected">{loading?<ActivityIndicator color={t.primary}/>:!order?<Text style={rs.muted}>Order not found for this account.</Text>:<><View style={rs.card}><Text style={rs.heading}>{order.ref}</Text><Text style={{color:t.primary,fontWeight:'900'}}>{order.status.replaceAll('_',' ')}</Text><Text style={rs.muted}>{order.restaurant_name} · ₹{order.total}</Text><Text style={rs.muted}>Payment: {order.payment_status}{order.refund_status?` · Refund: ${order.refund_status}`:''}</Text><GroceryOnlinePayment kind="restaurant" order={order} onChange={setOrder}/><GroceryOrderReplacements order={restaurantReplacementOrder(order)} onChange={load} kind="restaurant"/><Text style={rs.muted}>{order.fulfillment==='pickup'?'Pickup':`Delivery address: ${order.delivery_address}`}</Text><Text style={rs.muted}>ETA/GPS: no live delivery-partner location is connected. The displayed restaurant preparation estimate is not live tracking.</Text><Pressable style={rs.chip} onPress={()=>router.push({pathname:'/order-tracking',params:{id:order.id,kind:'restaurant'}} as never)}><Text style={rs.chipText}>Open delivery tracking</Text></Pressable>{['placed','pending_payment'].includes(order.status)?<Pressable style={rs.chip} onPress={cancel}><Text style={rs.chipText}>Cancel order (when eligible)</Text></Pressable>:null}</View><Text style={rs.heading}>Status history</Text>{(order.status_history||[]).map((h:any,i:number)=><View key={`${h.status}-${i}`} style={rs.card}><Text style={{color:t.text,fontWeight:'800'}}>{h.status.replaceAll('_',' ')}</Text><Text style={rs.muted}>{new Date(h.at).toLocaleString()}</Text>{h.note?<Text style={rs.muted}>{h.note}</Text>:null}</View>)}{order.status==='delivered'?<View style={rs.card}><Text style={rs.heading}>Rate your order</Text><View style={rs.row}>{[1,2,3,4,5].map(n=><Pressable key={n} style={[rs.chip,rating===n&&rs.chipActive]} onPress={()=>setRating(n)}><Text style={[rs.chipText,rating===n&&rs.chipTextActive]}>{n} ★</Text></Pressable>)}</View><TextInput value={comment} onChangeText={setComment} placeholder="Optional review" placeholderTextColor={t.textMuted} style={rs.input}/><Pressable style={rs.button} onPress={review}><Text style={rs.buttonText}>Submit review</Text></Pressable></View>:null}</>}{message?<Text style={{color:t.primary,fontSize:12}}>{message}</Text>:null}<Pressable style={rs.chip} onPress={()=>{if(order) router.push({pathname:'/restaurant/support',params:{order_id:order.id,order_kind:'restaurant'}} as never)}}><Text style={rs.chipText}>Need help? Contact support</Text></Pressable></RestaurantPage>}
++type Order=Omit<ReplacementOrder, 'items'>&{id:string;ref:string;restaurant_id:string;restaurant_name:string;status:string;payment_status:string;payment_method?:string;refund_status?:string;total:number;created_at:string;items:any[];coupon_invoice_breakdown?: { eligible_item_paise: number; discount_paise: number; funding_paise: Record<string, number>; taxable_value: number; tax: number; total: number };status_history:any[];delivery_address:string;fulfillment:string};
++export default function RestaurantOrderDetail(){const {id}=useLocalSearchParams<{id:string}>();const router=useRouter();const [order,setOrder]=useState<Order|null>(null);const [loading,setLoading]=useState(true);const [message,setMessage]=useState('');const [rating,setRating]=useState(5);const [comment,setComment]=useState('');const load=useCallback(()=>{setLoading(true);return api.get<Order[]>('/restaurant/orders/mine').then(rows=>setOrder(rows.find(o=>o.id===id)||null)).catch((e:any)=>setMessage(e?.message||'Sign in to view this order.')).finally(()=>setLoading(false))},[id]);useFocusEffect(useCallback(()=>{load()},[load]));async function cancel(){try{const updated=await api.post<Order>(`/restaurant/orders/${id}/cancel`,{});setOrder(updated);setMessage('Cancellation saved.')}catch(e:any){setMessage(e?.message||'This order can no longer be cancelled online.')}}async function review(){if(!order)return;try{const r=await api.post(`/restaurants/${order.restaurant_id}/reviews`,{rating,comment});setMessage(`Review saved. Updated restaurant rating: ${(r as any).rating}`)}catch(e:any){setMessage(e?.message||'Review could not be saved. Only delivered orders can be reviewed.')}}return <RestaurantPage title="Order tracking" subtitle="Persistent order status · no GPS tracking is available unless a delivery provider is connected">{loading?<ActivityIndicator color={t.primary}/>:!order?<Text style={rs.muted}>Order not found for this account.</Text>:<><View style={rs.card}><Text style={rs.heading}>{order.ref}</Text><Text style={{color:t.primary,fontWeight:'900'}}>{order.status.replaceAll('_',' ')}</Text><Text style={rs.muted}>{order.restaurant_name} · ₹{order.total}</Text><Text style={rs.muted}>Payment: {order.payment_status}{order.refund_status?` · Refund: ${order.refund_status}`:''}</Text>{order.coupon_invoice_breakdown ? <View style={rs.card}>
++  <Text style={rs.heading}>Coupon receipt breakdown</Text>
++  <Text style={rs.muted}>Eligible items ₹{(order.coupon_invoice_breakdown.eligible_item_paise / 100).toFixed(2)} · Item discount −₹{(order.coupon_invoice_breakdown.discount_paise / 100).toFixed(2)}</Text>
++  <Text style={rs.muted}>{Object.entries(order.coupon_invoice_breakdown.funding_paise).map(([source, amount]) => `${source === "advertiser" ? "Brand" : source === "seller" ? "Shop" : "COME-IN"} ₹${(amount / 100).toFixed(2)}`).join(" · ")}</Text>
++  <Text style={rs.muted}>Taxable value ₹{order.coupon_invoice_breakdown.taxable_value.toFixed(2)} · Tax ₹{order.coupon_invoice_breakdown.tax.toFixed(2)} · Total ₹{order.coupon_invoice_breakdown.total.toFixed(2)}</Text>
++</View> : null}<GroceryOnlinePayment kind="restaurant" order={order} onChange={setOrder}/><GroceryOrderReplacements order={restaurantReplacementOrder(order)} onChange={load} kind="restaurant"/><Text style={rs.muted}>{order.fulfillment==='pickup'?'Pickup':`Delivery address: ${order.delivery_address}`}</Text><Text style={rs.muted}>ETA/GPS: no live delivery-partner location is connected. The displayed restaurant preparation estimate is not live tracking.</Text><Pressable style={rs.chip} onPress={()=>router.push({pathname:'/order-tracking',params:{id:order.id,kind:'restaurant'}} as never)}><Text style={rs.chipText}>Open delivery tracking</Text></Pressable>{['placed','pending_payment'].includes(order.status)?<Pressable style={rs.chip} onPress={cancel}><Text style={rs.chipText}>Cancel order (when eligible)</Text></Pressable>:null}</View><Text style={rs.heading}>Status history</Text>{(order.status_history||[]).map((h:any,i:number)=><View key={`${h.status}-${i}`} style={rs.card}><Text style={{color:t.text,fontWeight:'800'}}>{h.status.replaceAll('_',' ')}</Text><Text style={rs.muted}>{new Date(h.at).toLocaleString()}</Text>{h.note?<Text style={rs.muted}>{h.note}</Text>:null}</View>)}{order.status==='delivered'?<View style={rs.card}><Text style={rs.heading}>Rate your order</Text><View style={rs.row}>{[1,2,3,4,5].map(n=><Pressable key={n} style={[rs.chip,rating===n&&rs.chipActive]} onPress={()=>setRating(n)}><Text style={[rs.chipText,rating===n&&rs.chipTextActive]}>{n} ★</Text></Pressable>)}</View><TextInput value={comment} onChangeText={setComment} placeholder="Optional review" placeholderTextColor={t.textMuted} style={rs.input}/><Pressable style={rs.button} onPress={review}><Text style={rs.buttonText}>Submit review</Text></Pressable></View>:null}</>}{message?<Text style={{color:t.primary,fontSize:12}}>{message}</Text>:null}<Pressable style={rs.chip} onPress={()=>{if(order) router.push({pathname:'/restaurant/support',params:{order_id:order.id,order_kind:'restaurant'}} as never)}}><Text style={rs.chipText}>Need help? Contact support</Text></Pressable></RestaurantPage>}
+--- a/frontend/app/seller/dashboard.tsx
++++ b/frontend/app/seller/dashboard.tsx
+@@ -1,7 +1,7 @@
+ import Feather from "@react-native-vector-icons/feather";
+ import { useRouter } from "expo-router";
+ import { useCallback, useEffect, useMemo, useState } from "react";
+-import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
++import { ActivityIndicator, TextInput, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+ import { api } from "@/src/lib/api";
+@@ -35,6 +35,14 @@
+   const [loading, setLoading] = useState(true);
+   const [refreshing, setRefreshing] = useState(false);
+   const [error, setError] = useState("");
++  const [couponDraft, setCouponDraft] = useState<{
++    id: string; name: string; budget_paise: number; shop_ids: string[]; terms: string;
++  }[] | null>(null);
++  const [couponNotice, setCouponNotice] = useState("");
++  const [couponBudget, setCouponBudget] = useState("");
++  const [couponLimit, setCouponLimit] = useState("");
++
++
+
+   const load = useCallback(async () => {
+     const current = await api.get<Shop | null>("/shops/mine");
+@@ -111,6 +119,37 @@
+         <Action icon="help-circle" label="Seller Help" hint="Guides, safe next steps and human support" onPress={() => router.push("/seller/help")} />
+         <Action icon="settings" label="Shop profile" hint="Hours, contact, availability and settings" onPress={() => router.push("/become-seller")} />
+       </View>
++      <View>
++        <Pressable onPress={async () => {
++          try {
++            setCouponDraft(await api.get<NonNullable<typeof couponDraft>>(`/seller/financial/coupon-drafts/${shop.id}`));
++          } catch (error: any) { setCouponNotice(error?.message || "Could not load shop coupon drafts."); }
++        }}><Text style={styles.title}>Load shop-funded coupon drafts</Text></Pressable>
++        {couponDraft ? <>
++          <TextInput accessibilityLabel="Shop coupon budget in paise" placeholder="Shop coupon budget in paise"
++            style={styles.muted} inputMode="numeric" value={couponBudget} onChangeText={setCouponBudget} />
++          <TextInput accessibilityLabel="Shop coupon redemption limit" placeholder="Shop coupon redemption limit"
++            style={styles.muted} inputMode="numeric" value={couponLimit} onChangeText={setCouponLimit} />
++          <Pressable onPress={async () => {
++            try {
++              await api.put(`/seller/financial/coupon-budget/${shop.id}`,
++                { budget_paise: Number(couponBudget), redemption_limit: Number(couponLimit) });
++              setCouponNotice("Shop-wide coupon limits saved.");
++            } catch (error: any) { setCouponNotice(error?.message || "Could not update shop coupon limits."); }
++          }}><Text style={styles.title}>Save shop coupon limits</Text></Pressable>
++        </> : null}
++        {couponDraft?.map((draft) => <View key={draft.id}>
++          <Text style={styles.muted}>{draft.name} · Budget ₹{(draft.budget_paise / 100).toFixed(2)}</Text>
++          <Text style={styles.muted}>{draft.terms}</Text>
++          <Pressable onPress={async () => {
++            try {
++              await api.post(`/seller/financial/promotion-drafts/${draft.id}/authorize-coupon-funding/${shop.id}`, {});
++              setCouponNotice("Shop funding authorization recorded for this draft.");
++            } catch (error: any) { setCouponNotice(error?.message || "Could not authorize this coupon draft."); }
++          }}><Text style={styles.title}>Authorize funding for {draft.name}</Text></Pressable>
++        </View>)}
++        {couponNotice ? <Text style={styles.muted}>{couponNotice}</Text> : null}
++      </View>
+     </ScrollView>
+   </View>;
+ }

@@ -18,3 +18,7 @@ Approval date **28 November 2026**.
 Decision. Coupon discounts apply only to eligible product/item value. They do not directly apply to commission, delivery charges, taxes or other non-item charges. The same calculation policy applies to Grocery, Restaurant, Online and Offline coupon-enabled flows.
 
 The approval authorizes the calculation rule for existing and future enabled paths. The funding and channel restrictions above still apply. Before a taxable channel is enabled, validate the applicable taxable base and invoice treatment with the authorized tax professional. Confirm commission payer, seller/platform ledger and funding allocation with the accounting owner before enabling any new commercial integration. Existing refund evidence controls and external provider validation requirements continue to apply.
+
+## Later six-task authorization
+
+The 28 November six-task execution authorization supersedes the former channel and funding decision hold within its explicit scope. See [owner approval](../coupon-six-tasks-20261128/OWNER-APPROVAL.md) and the [current policy register](../coupon-six-tasks-20261128/POLICY-REGISTER.md).
