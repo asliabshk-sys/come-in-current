@@ -1008,3 +1008,7 @@ T9-12 implements all four owner-approved decisions for Grocery and Restaurant. T
 ### 24 November 2026 — T9-12 operational rollout verification
 
 T9-12 remains **FULLY IMPLEMENTED AND VERIFIED** for Grocery and Restaurant. The operational patch separates Admin eligibility preview from confirmed enrollment. Disposable checks verified grace, activation, audit and recovery. Live enrollment remains an explicit Admin action. Native iOS and Android and genuine Razorpay TEST are blocked by the prerequisites recorded in the evidence. Apply `patches/task9-legacy-enrollment-review.patch` after the lifecycle patch. [Verification](evidence/task-9-final/replacement-rollout-20261124/VERIFICATION.md) · [Admin runbook](evidence/task-9-final/replacement-rollout-20261124/ADMIN-RUNBOOK.md)
+
+### 28 November 2026 — Task 9 approved coupon scope
+
+Approved Grocery cash coupons now have audited draft revisions, explicit receipt funding attribution, reconciliation checks and Admin exhaustion notices. Coupon status remains **PARTIALLY VERIFIED** across all channels because Restaurant, online redemption, additional funders and paid/partial reversal terms await specific approval. Apply `patches/task9-coupon-approved-scope-completion.patch` after the existing Task 9 patch series. [Implementation](evidence/task-9-final/coupon-completion-20261128/IMPLEMENTATION.md) · [Policies](evidence/task-9-final/coupon-completion-20261128/POLICY-REGISTER.md) · [Tests](evidence/task-9-final/coupon-completion-20261128/TESTS.md)

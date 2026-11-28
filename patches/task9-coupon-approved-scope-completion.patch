@@ -1,0 +1,397 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -4820,10 +4820,12 @@
+             raise HTTPException(409, "Coupon code is already assigned")
+         if utc(draft["expires_at"]) <= now_utc():
+             raise HTTPException(409, "Coupon campaign expired")
++        if draft.get("superseded_by"):
++            raise HTTPException(409, "This coupon draft has been revised")
+         if draft.get("activated_coupon_code"):
+             raise HTTPException(409, "This draft already has an activated coupon")
+         updated = await db.financial_policy_drafts.update_one(
+-            {"_id": draft_id, "activated_coupon_code": {"$exists": False}},
++            {"_id": draft_id, "activated_coupon_code": {"$exists": False}, "superseded_by": {"$exists": False}},
+             {"$set": {"activated_coupon_code": body.code}}, session=session,
+         )
+         if updated.modified_count != 1:
+@@ -4849,7 +4851,8 @@
+     return [doc_out(row) async for row in db.financial_policy_drafts.find(
+         {"activation.code": {"$exists": True}},
+         {"_id": 1, "activation.code": 1, "status": 1, "budget_paise": 1, "spent_paise": 1,
+-         "redemptions": 1, "starts_at": 1, "expires_at": 1},
++         "redemptions": 1, "starts_at": 1, "expires_at": 1, "max_redemptions": 1,
++         "per_customer_limit": 1, "funding_allocation_basis_points": 1},
+     ).sort("activated_at", -1).limit(100)]
+
+
+@@ -4884,6 +4887,10 @@
+             {"$group": {"_id": "$order_id", "spent": {"$sum": {"$cond": [
+                 {"$eq": ["$action", "grocery_coupon_spent"]}, 1, 0]}},
+                 "released": {"$sum": {"$cond": [{"$eq": ["$action", "grocery_coupon_released"]}, 1, 0]}},
++                "bad_funding": {"$sum": {"$cond": [{"$or": [
++                    {"$ne": [{"$ifNull": ["$campaign_id", f"coupon:{code}"]}, f"coupon:{code}"]},
++                    {"$ne": [{"$ifNull": ["$funding_paise.come_in", "$amount_paise"]}, "$amount_paise"]},
++                ]}, 1, 0]}},
+                 "gross_paise": {"$sum": {"$cond": [
+                     {"$eq": ["$action", "grocery_coupon_spent"]}, "$amount_paise", 0]}},
+                 "released_paise": {"$sum": {"$cond": [
+@@ -4894,7 +4901,10 @@
+             {"$set": {"receipt": {"$arrayElemAt": ["$orders.coupon_redemption", 0]}}},
+             {"$match": {"$expr": {"$not": [{"$and": [
+                 {"$eq": ["$spent", 1]},
++                {"$eq": ["$bad_funding", 0]},
+                 {"$eq": ["$receipt.code", code]},
++                {"$eq": [{"$ifNull": ["$receipt.campaign_id", f"coupon:{code}"]}, f"coupon:{code}"]},
++                {"$eq": [{"$ifNull": ["$receipt.funding_paise.come_in", "$receipt.discount_paise"]}, "$receipt.discount_paise"]},
+                 {"$eq": ["$gross_paise", "$receipt.discount_paise"]},
+                 {"$or": [
+                     {"$and": [{"$eq": ["$receipt.state", "spent"]}, {"$eq": ["$released", 0]}]},
+@@ -4995,7 +5005,7 @@
+         totals["total"] = float(money(totals["total"]) - Decimal(coupon["discount_paise"]) / 100)
+
+
+-async def _record_grocery_coupon_event(session, order, coupon, action):
++async def _record_grocery_coupon_event(session, order, coupon, action, *, actor_id=None):
+     delta = coupon["discount_paise"] if action == "spent" else -coupon["discount_paise"]
+     query = {"_id": f"coupon:{coupon['code']}"}
+     if action == "released":
+@@ -5015,7 +5025,24 @@
+                 "message": "This coupon is no longer available. No order was placed. Request a fresh quote and review the total."})
+         raise HTTPException(409, "Coupon accounting record is unavailable")
+     await db.financial_audit.insert_one({"action": f"grocery_coupon_{action}", "coupon_code": coupon["code"],
+-        "order_id": str(order["_id"]), "actor_id": order["customer_id"], "amount_paise": abs(delta), "created_at": now_utc()}, session=session)
++        "order_id": str(order["_id"]), "actor_id": actor_id or order["customer_id"],
++        "customer_id": order["customer_id"], "campaign_id": query["_id"],
++        "funding_paise": {"come_in": abs(delta)}, "amount_paise": abs(delta), "created_at": now_utc()}, session=session)
++    if action != "spent":
++        return
++    campaign = await db.financial_policy_drafts.find_one(query["_id"], session=session)
++    if campaign["spent_paise"] < campaign["budget_paise"] and campaign["redemptions"] < campaign["max_redemptions"]:
++        return
++    admins = db.users.find({"role": "admin"}, {"_id": 1}, session=session)
++    created_at = now_utc()
++    notices = [{
++        "user_id": str(admin["_id"]), "kind": "grocery_coupon_exhausted", "title": "Coupon campaign exhausted",
++        "body": f"{coupon['code']} reached its campaign budget or redemption limit.",
++        "data": {"coupon_code": coupon["code"], "order_id": str(order["_id"])},
++        "read": False, "channel": "in_app", "push_status": "not_configured", "created_at": created_at,
++    } async for admin in admins]
++    if notices:
++        await db.notifications.insert_many(notices, session=session)
+
+
+ @api.post("/grocery/quotes")
+@@ -5215,8 +5242,11 @@
+                     raise HTTPException(status_code=409, detail={"code": "insufficient_stock", "message": "Stock changed while checking out. No order was placed; review your cart."})
+             order_doc["items"] = latest_lines
+             if coupon:
++                order_doc.setdefault("_id", ObjectId())
+                 order_doc["coupon_discount"] = coupon["discount_paise"] / 100
+-                order_doc["coupon_redemption"] = {**coupon, "state": "spent"}
++                order_doc["coupon_redemption"] = {**coupon, "state": "spent", "campaign_id": f"coupon:{coupon['code']}",
++                                                  "redemption_id": str(order_doc["_id"]),
++                                                  "funding_paise": {"come_in": coupon["discount_paise"]}}
+             res = await db.orders.insert_one(order_doc, session=session)
+             order_doc["_id"] = res.inserted_id
+             if coupon:
+@@ -5343,6 +5373,12 @@
+                 raise HTTPException(status_code=409, detail="This order can no longer be cancelled online; contact support")
+             if order.get("payment_status") not in {"cod_pending", "awaiting_upi_payment", "pay_at_pickup_pending", "pay_at_shop_pending", "razorpay_pending"}:
+                 raise HTTPException(status_code=409, detail="Payment may already have been collected or used. Contact support; no refund has been issued")
++            coupon = order.get("coupon_redemption") or {}
++            payment_evidence = any(order.get(key) for key in (
++                "razorpay_payment_id", "gateway_payment_id", "cash_collection_confirmed_at",
++            )) or order.get("refund_status") not in {None, "", "none", "not_refunded"}
++            if coupon and payment_evidence:
++                raise HTTPException(409, "Payment or refund evidence requires support review. Coupon funds were retained.")
+             await _restore_grocery_order_stock(session, order)
+             now = now_utc()
+             result = await db.orders.update_one(
+@@ -5359,9 +5395,8 @@
+             )
+             if result.modified_count != 1:
+                 raise HTTPException(status_code=409, detail="Order changed while cancellation was processing; refresh your orders")
+-            coupon = order.get("coupon_redemption") or {}
+             if coupon.get("state") == "spent" and coupon.get("release_unpaid_cancellation"):
+-                await _record_grocery_coupon_event(session, order, coupon, "released")
++                await _record_grocery_coupon_event(session, order, coupon, "released", actor_id=actor.get("id"))
+                 await db.orders.update_one({"_id": oid}, {"$set": {"coupon_redemption.state": "released"}}, session=session)
+             fresh = await db.orders.find_one({"_id": oid}, session=session)
+             return doc_out(fresh)
+@@ -9168,6 +9203,11 @@
+     expiry_rule_reference: Optional[str] = Field(default=None, max_length=200)
+
+
++class GroceryCouponDraftRevisionIn(BaseModel):
++    draft: PromotionPolicyDraftIn
++    reason: str = Field(min_length=5, max_length=500)
++
++
+ @api.get("/admin/financial/promotion-drafts")
+ async def admin_promotion_policy_drafts(_: dict = Depends(require_role("admin"))):
+     return [doc_out(row) async for row in db.financial_policy_drafts.find({"status": "draft"}).sort("created_at", -1).limit(100)]
+@@ -9175,6 +9215,20 @@
+
+ @api.post("/admin/financial/promotion-drafts")
+ async def save_promotion_policy_draft(body: PromotionPolicyDraftIn, user: dict = Depends(require_role("admin"))):
++    return await _save_promotion_policy_draft(body, user)
++
++
++@api.post("/admin/financial/promotion-drafts/{draft_id}/revise-grocery-coupon")
++async def revise_grocery_coupon_draft(draft_id: str, body: GroceryCouponDraftRevisionIn,
++                                      user: dict = Depends(require_role("admin"))):
++    if len(body.reason.strip()) < 5:
++        raise HTTPException(422, "Provide a revision reason.")
++    if body.draft.kind not in {"shop", "campaign", "sponsored"} or body.draft.restaurant_ids:
++        raise HTTPException(422, "This action is limited to Grocery coupon drafts.")
++    return await _save_promotion_policy_draft(body.draft, user, revision_of=draft_id, reason=body.reason.strip())
++
++
++async def _save_promotion_policy_draft(body, user, *, revision_of=None, reason=None):
+     if body.starts_at.utcoffset() is None or body.expires_at.utcoffset() is None:
+         raise HTTPException(422, "Campaign dates must include a time zone.")
+     if body.expires_at <= body.starts_at:
+@@ -9200,12 +9254,30 @@
+         if any(not value.strip() or len(value) > 100 for value in payload[field]):
+             raise HTTPException(422, "Invalid campaign eligibility reference.")
+         payload[field] = sorted(set(payload[field]))
+-    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
++    identity = payload if revision_of is None else {"draft": payload, "revision_of": revision_of}
++    digest = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+     now = now_utc()
+
+     async def apply(session):
++        if revision_of:
++            source = await db.financial_policy_drafts.find_one({"_id": revision_of, "status": "draft"}, session=session)
++            if (not source or source.get("kind") not in {"shop", "campaign", "sponsored"}
++                    or source.get("restaurant_ids") or source.get("activated_coupon_code")):
++                raise HTTPException(409, "Only unpublished Grocery coupon drafts can be revised.")
++            if source.get("superseded_by") == digest:
++                return doc_out(await db.financial_policy_drafts.find_one({"_id": digest}, session=session))
++            updated = await db.financial_policy_drafts.update_one(
++                {"_id": revision_of, "superseded_by": {"$exists": False}, "activated_coupon_code": {"$exists": False}},
++                {"$set": {"superseded_by": digest}}, session=session,
++            )
++            if not updated.modified_count:
++                raise HTTPException(409, "Coupon draft changed. Reload before revising.")
+         record = {"_id": digest, **payload, "status": "draft", "redemption_enabled": False,
+                   "created_by": user["id"], "created_at": now}
++        if revision_of:
++            record["revision_of"] = revision_of
++            await db.financial_audit.insert_one({"action": "grocery_coupon_draft_revised", "actor_id": user["id"],
++                "policy_id": digest, "previous_policy_id": revision_of, "reason": reason, "created_at": now}, session=session)
+         result = await db.financial_policy_drafts.update_one(
+             {"_id": digest}, {"$setOnInsert": record}, upsert=True, session=session,
+         )
+--- a/backend/tests/test_task9_coupon_checkout.py
++++ b/backend/tests/test_task9_coupon_checkout.py
+@@ -63,6 +63,23 @@
+                 assert (await post(path, activation, "admin")).status_code == 200
+                 assert (await post(path, activation, "admin")).status_code == 200
+                 assert await db.financial_audit.count_documents({"action": "grocery_coupon_activated"}) == 1
++                original = await post("/admin/financial/promotion-drafts", {**draft, "name": "Unpublished coupon"}, "admin")
++                original_id = original.json()["id"]
++                revise = f"/admin/financial/promotion-drafts/{original_id}/revise-grocery-coupon"
++                revision = {"draft": {**draft, "name": "Revised coupon"}, "reason": "Correct the coupon name"}
++                assert (await post(revise, revision, "first")).status_code == 403
++                assert (await post(revise, {**revision, "reason": "   "}, "admin")).status_code == 422
++                versions = await asyncio.gather(*(post(revise, revision, "admin") for _ in range(2)))
++                assert all(response.status_code == 200 for response in versions)
++                revised_id = versions[0].json()["id"]
++                assert versions[1].json()["id"] == revised_id
++                assert (await db.financial_policy_drafts.find_one({"_id": original_id}))["superseded_by"] == revised_id
++                assert await db.financial_audit.count_documents({"action": "grocery_coupon_draft_revised", "policy_id": revised_id}) == 1
++                blocked = f"/admin/financial/promotion-drafts/{original_id}/activate-grocery-coupon"
++                assert (await post(blocked, {**activation, "code": "NEWDRAFT"}, "admin")).status_code == 409
++                published = f"/admin/financial/promotion-drafts/{saved.json()['id']}/revise-grocery-coupon"
++                assert (await post(published, revision, "admin")).status_code == 409
++
+
+                 def items(index):
+                     return [{"product_id": str(products[index]), "qty": 1}]
+@@ -126,13 +143,25 @@
+                 actor = ("first", "second")[winner]
+                 order = results[winner].json()
+                 assert (await place(actor, winner, tokens[winner])).json()["id"] == order["id"]
++                assert order["coupon_redemption"]["redemption_id"] == order["id"]
++                assert order["coupon_redemption"]["campaign_id"] == "coupon:TEST20"
++                assert order["coupon_redemption"]["funding_paise"] == {"come_in": 2000}
+                 assert await db.financial_audit.count_documents({"action": "grocery_coupon_spent"}) == 1
++                notices = await db.notifications.find({"kind": "grocery_coupon_exhausted"}).to_list(None)
++                assert len(notices) == 1 and notices[0]["data"]["order_id"] == order["id"]
++                admin_uid = (await db.users.find_one({"role": "admin"}))["_id"]
++                assert notices[0]["user_id"] == str(admin_uid)
++
+                 recon = campaign_path + "/reconciliation"
+                 assert (await http.get(recon, headers=auth["first"])).status_code == 403
+                 funded = (await http.get(recon, headers=auth["admin"])).json()
+                 assert funded["status"] == "balanced" and funded["receipt_paise"] == 2000
+                 assert funded["remaining_paise"] == 0 and funded["funding_allocation_basis_points"] == {"come_in": 10000}
+                 assert funded["unmatched_audit_orders"] == funded["refund_review_orders"] == 0
++                await db.financial_audit.update_one({"action": "grocery_coupon_spent"}, {"$set": {"funding_paise.come_in": 1999}})
++                assert (await http.get(recon, headers=auth["admin"])).json()["status"] == "review_required"
++                await db.financial_audit.update_one({"action": "grocery_coupon_spent"}, {"$set": {"funding_paise.come_in": 2000}})
++
+                 wrong_order = str(ObjectId())
+                 await db.financial_audit.update_one({"action": "grocery_coupon_spent"}, {"$set": {"order_id": wrong_order}})
+                 mismatch = (await http.get(recon, headers=auth["admin"])).json()
+@@ -143,6 +172,8 @@
+                 pending_refund = (await http.get(recon, headers=auth["admin"])).json()
+                 assert pending_refund["refund_review_orders"] == 1
+                 assert pending_refund["audit_released_paise"] == 0
++                assert (await post(f"/orders/{order['id']}/cancel", {}, actor)).status_code == 409
++                assert await db.financial_audit.count_documents({"action": "grocery_coupon_released"}) == 0
+                 await db.orders.update_one({"_id": ObjectId(order["id"])}, {"$unset": {"refund_status": ""}})
+                 assert (await quote("second", 1)).status_code == 409
+                 await db.orders.update_one({"_id": ObjectId(order["id"])}, {"$set": {"payment_status": "paid"}})
+@@ -188,6 +219,75 @@
+                 close = {"status": "closed", "expected_status": "paused", "reason": "Fixture close"}
+                 assert (await http.patch(campaign_path, json=close, headers=auth["admin"])).status_code == 200
+                 assert (await http.patch(campaign_path, json=resumes, headers=auth["admin"])).status_code == 409
++
++                # Percentage, product/category eligibility and separate customer/global limits.
++                first_id = str((await db.users.find_one({"email": "first@fixture.example"}))["_id"])
++                saved_percent = await post("/admin/financial/promotion-drafts", {
++                    **draft, "name": "Percentage fixture", "discount_model": "percentage", "fixed_discount_paise": None,
++                    "discount_basis_points": 2500, "budget_paise": 10000, "customer_budget_paise": 4000,
++                    "min_order_paise": 8000, "max_redemptions": 2, "per_customer_limit": 1,
++                    "product_ids": [str(products[0])], "category_ids": ["dairy"],
++                }, "admin")
++                percentage_path = f"/admin/financial/promotion-drafts/{saved_percent.json()['id']}/activate-grocery-coupon"
++                assert (await post(percentage_path, {**activation, "code": "PERCENT", "customer_scope": "allowlist",
++                                                    "customer_ids": [first_id]}, "admin")).status_code == 200
++
++                async def percent(items, actor="first"):
++                    return await post("/grocery/quotes", {"items": items, "coupon_code": "PERCENT"}, actor)
++
++                assert (await percent(items(0), "second")).status_code == 403
++                assert (await percent(items(1))).status_code == 409
++                await db.products.update_one({"_id": products[0]}, {"$set": {"price": 79}})
++                assert (await percent(items(0))).status_code == 409
++                await db.products.update_one({"_id": products[0]}, {"$set": {"price": 100}})
++                result = await percent(items(0))
++                assert result.json()["coupon"]["discount_paise"] == 2000  # capped below 25% of the item value
++                cart = items(0) + items(1)
++                assert (await percent(cart)).json()["coupon"]["discount_paise"] == 2000
++                payload = {"items": [{"product_id": str(products[0]), "qty": 1, "name": "Item", "unit": "pack",
++                                      "price": 1, "shop_id": str(shop)}], "delivery_address": "Fixture address",
++                           "idempotency_key": "fixture-coupon-percent", "quote_token": result.json()["quote_token"]}
++                await db.shops.update_one({"_id": shop}, {"$addToSet": {"payment_methods": "online_razorpay"}})
++                with monkeypatch.context() as offline:
++                    offline.setattr(server, "_grocery_razorpay_keys", lambda: ("fixture-key", "fixture-secret"))
++                    denied = await post("/orders", {**payload, "payment_method": "online_razorpay"}, "first")
++                    assert denied.status_code == 422 and "only for Grocery cash" in denied.json()["detail"]
++                assert (await db.financial_policy_drafts.find_one({"_id": "coupon:PERCENT"}))["spent_paise"] == 0
++                assert (await post("/orders", {**payload, "payment_method": "cod"}, "first")).status_code == 200
++                assert "Your coupon limit" in (await percent(items(0))).json()["detail"]
++
++                limited = await post("/admin/financial/promotion-drafts", {
++                    **draft, "name": "Global limit fixture", "budget_paise": 10000, "max_redemptions": 1,
++                }, "admin")
++                global_path = f"/admin/financial/promotion-drafts/{limited.json()['id']}/activate-grocery-coupon"
++                assert (await post(global_path, {**activation, "code": "GLOBAL"}, "admin")).status_code == 200
++                global_quote = await post("/grocery/quotes", {"items": items(0), "coupon_code": "GLOBAL"}, "first")
++                global_payload = {**payload, "payment_method": "cod", "idempotency_key": "fixture-coupon-global",
++                                  "quote_token": global_quote.json()["quote_token"]}
++                await db.products.update_one({"_id": products[0]}, {"$set": {"price": 102}})
++                assert (await post("/orders", global_payload, "first")).status_code == 409
++                assert (await db.financial_policy_drafts.find_one({"_id": "coupon:GLOBAL"}))["spent_paise"] == 0
++                await db.products.update_one({"_id": products[0]}, {"$set": {"price": 100}})
++                assert (await post("/orders", global_payload, "first")).status_code == 200
++                denied = await post("/grocery/quotes", {"items": items(1), "coupon_code": "GLOBAL"}, "second")
++                assert denied.status_code == 409
++                assert "redemption limit" in denied.json()["detail"]
++                assert await db.notifications.count_documents({"kind": "grocery_coupon_exhausted", "data.coupon_code": "GLOBAL"}) == 1
++
++
++                restaurant_id = str((await db.restaurants.insert_one({
++                    "status": "approved", "available": True, "tax_rate": 10, "delivery_fee": 15,
++                })).inserted_id)
++                item_id = str((await db.restaurant_menu.insert_one({
++                    "restaurant_id": restaurant_id, "name": "Fixture menu item", "price": 100, "available": True,
++                })).inserted_id)
++                quote_payload = {"restaurant_id": restaurant_id, "items": [{"menu_item_id": item_id, "quantity": 1}],
++                                 "fulfillment": "delivery"}
++                plain = await post("/restaurant/cart/quote", quote_payload, "first")
++                injected = await post("/restaurant/cart/quote", {**quote_payload, "coupon_code": "PERCENT",
++                                                                    "coupon_discount": 99}, "first")
++                assert plain.status_code == 200 and injected.json() == plain.json()
++                assert plain.json()["total"] == 125
+         finally:
+             await client.drop_database(db.name)
+             client.close()
+--- a/frontend/app/admin.tsx
++++ b/frontend/app/admin.tsx
+@@ -735,11 +735,13 @@
+   const { colors } = useTheme();
+   const [expanded, setExpanded] = useState(false);
+   const [draft, setDraft] = useState("");
+-  const [campaigns, setCampaigns] = useState<{ id: string; activation: { code: string }; status: string; spent_paise: number; budget_paise: number }[]>([]);
++  const [revision, setRevision] = useState<string | null>(null);
++  const [revisionReason, setRevisionReason] = useState("");
++  const [campaigns, setCampaigns] = useState<{ id: string; activation: { code: string }; status: string; spent_paise: number; budget_paise: number; redemptions: number; max_redemptions: number; per_customer_limit: number; expires_at: string; funding_allocation_basis_points: { come_in?: number } }[]>([]);
+   const [campaignReason, setCampaignReason] = useState("");
+   const [activation, setActivation] = useState("");
+   const [notice, setNotice] = useState("");
+-  const [rows, setRows] = useState<{ id: string; name: string; kind: string; budget_paise: number }[]>([]);
++  const [rows, setRows] = useState<{ id: string; name: string; kind: string; budget_paise: number; activated_coupon_code?: string; superseded_by?: string; restaurant_ids?: string[] }[]>([]);
+   const load = async () => {
+     try { setRows(await api.get<typeof rows>("/admin/financial/promotion-drafts")); }
+     catch (error: any) { setNotice(error?.message || "Could not load drafts."); }
+@@ -754,9 +756,22 @@
+       <Text style={styles.cardMeta}>Drafts require explicit activation. Grocery cash checkout supports eligible COME-IN-funded, nonstacking campaigns.</Text>
+       <Text style={styles.cardMeta}>Enter the campaign name, kind, dates with time zones, limits in paise, funding reference, eligibility and published terms as JSON.</Text>
+       <TextInput accessibilityLabel="Promotion draft JSON" multiline value={draft} onChangeText={setDraft} style={{ color: colors.onSurface }} />
+-      <ActionBtn label="Save promotion draft" onPress={async () => {
++      {revision ? <>
++        <TextInput accessibilityLabel="Coupon draft revision reason" value={revisionReason} onChangeText={setRevisionReason}
++          placeholder="Reason for revising the draft" style={{ color: colors.onSurface }} />
++        <ActionBtn label="Cancel draft revision" onPress={() => { setRevision(null); setRevisionReason(""); }} />
++      </> : null}
++      <ActionBtn label={revision ? "Save coupon draft revision" : "Save promotion draft"} onPress={async () => {
+         try {
+-          await api.post("/admin/financial/promotion-drafts", JSON.parse(draft));
++          const payload = JSON.parse(draft);
++          if (revision) {
++            await api.post(`/admin/financial/promotion-drafts/${revision}/revise-grocery-coupon`,
++              { draft: payload, reason: revisionReason.trim() });
++            setRevision(null);
++            setRevisionReason("");
++          } else {
++            await api.post("/admin/financial/promotion-drafts", payload);
++          }
+           setNotice("Draft saved. Redemption remains disabled.");
+           await load();
+         } catch (error: any) { setNotice(error?.message || "Could not save draft."); }
+@@ -766,7 +781,8 @@
+       {campaigns.length ? <TextInput accessibilityLabel="Coupon campaign change reason" value={campaignReason}
+         onChangeText={setCampaignReason} placeholder="Reason for changing campaign status" style={{ color: colors.onSurface }} /> : null}
+       {campaigns.map((campaign) => <View key={campaign.id}>
+-        <Text style={styles.cardMeta}>{campaign.activation.code} · {campaign.status} · ₹{(campaign.spent_paise / 100).toFixed(2)} of ₹{(campaign.budget_paise / 100).toFixed(2)} spent</Text>
++        <Text style={styles.cardMeta}>{campaign.activation.code} · {campaign.status} · ₹{(campaign.spent_paise / 100).toFixed(2)} of ₹{(campaign.budget_paise / 100).toFixed(2)} spent · ₹{((campaign.budget_paise - campaign.spent_paise) / 100).toFixed(2)} remaining · {campaign.redemptions}/{campaign.max_redemptions} redeemed · {campaign.per_customer_limit} per customer · expires {new Date(campaign.expires_at).toLocaleString()}</Text>
++        <Text style={styles.cardMeta}>COME-IN funding {(campaign.funding_allocation_basis_points.come_in ?? 0) / 100}%</Text>
+         <ActionBtn label={`Reconcile ${campaign.activation.code}`} onPress={async () => {
+           try {
+             const result = await api.get<{ status: string; receipt_paise: number; audit_released_paise: number; unmatched_audit_orders: number; refund_review_orders: number }>(`/admin/financial/grocery-coupons/${campaign.activation.code}/reconciliation`);
+@@ -786,12 +802,19 @@
+       <TextInput accessibilityLabel="Grocery coupon activation JSON" multiline value={activation} onChangeText={setActivation} style={{ color: colors.onSurface }} />
+       {rows.map((row) => <View key={row.id}>
+         <Text style={styles.cardMeta}>{row.name} · {row.kind} · ₹{(row.budget_paise / 100).toFixed(2)} budget</Text>
+-        <ActionBtn label={`Activate Grocery coupon for ${row.name}`} onPress={async () => {
++        {!row.activated_coupon_code && !row.superseded_by && !row.restaurant_ids?.length && ["shop", "campaign", "sponsored"].includes(row.kind) ? (
++          <ActionBtn label={`Edit coupon draft ${row.name}`} onPress={() => {
++            setDraft(JSON.stringify(row, null, 2));
++            setRevision(row.id);
++            setRevisionReason("");
++          }} />
++        ) : null}
++        {!row.superseded_by ? <ActionBtn label={`Activate Grocery coupon for ${row.name}`} onPress={async () => {
+           try {
+             const result = await api.post<{ code: string }>(`/admin/financial/promotion-drafts/${row.id}/activate-grocery-coupon`, JSON.parse(activation));
+             setNotice(`Grocery cash coupon ${result.code} active.`);
+           } catch (error: any) { setNotice(error?.message || "Could not activate Grocery coupon."); }
+-        }} />
++        }} /> : null}
+       </View>)}
+     </> : null}
+   </View>;
