@@ -1107,3 +1107,8 @@ Continued from `9cb6793b8a9a8ac7594708acdb27904dac0411ed` on `work`. Apply `patc
 ## Coupon campaign recovery — 28 November 2026
 
 The source-access blocker was resolved using the sanitized archive and ordered checkpoint patches. Open external dependencies are written GST and statutory invoice approval, genuine Razorpay TEST and terminal-intent evidence, sponsor authority and independent settlement proof, and verified COD payout. [Recovery and verification report](evidence/task-9-final/coupon-campaign-recovery-20261128/REPORT.md) · [Task 2 patch](patches/task9-coupon-reconciliation-online-only.patch)
+
+
+## Coupon master campaign checkpoint
+
+The external gates are qualified GST and statutory issuance approval, Razorpay TEST capture and terminal-intent confirmation, independent sponsor authority and settlement, and independently verified COD payout and associated restoration. [Campaign report](evidence/task-9-final/coupon-master-campaign-20261128/FINAL-REPORT.md)

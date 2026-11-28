@@ -273,3 +273,8 @@ Continued from `9cb6793b8a9a8ac7594708acdb27904dac0411ed` on `work`. Apply `patc
 ## Coupon campaign recovery — 28 November 2026
 
 Read the recovery report before continuing coupon Tasks 1, 2, 4 and 5. The usable source is `/workspace/coupon-recovered`. If absent, replay the exact recorded patch sequence on a fresh extraction of the checksum-verified 22 November snapshot. Continue from the external evidence gates after reviewing the local Task 2 patch. Coupon Tasks 3 and 6 are protected. [Recovery and verification report](evidence/task-9-final/coupon-campaign-recovery-20261128/REPORT.md) · [Task 2 patch](patches/task9-coupon-reconciliation-online-only.patch)
+
+
+## Coupon master campaign checkpoint
+
+Start from the remote `work` head and this final report. Reconstruct the application using the recorded final patch order as needed. Review the external evidence gates before changing financial behavior or enabling paths. [Campaign report](evidence/task-9-final/coupon-master-campaign-20261128/FINAL-REPORT.md)

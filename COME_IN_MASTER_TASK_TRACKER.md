@@ -1226,3 +1226,8 @@ Continued from `9cb6793b8a9a8ac7594708acdb27904dac0411ed` on `work`. Apply `patc
 ## Coupon campaign recovery — 28 November 2026
 
 Coupon Tasks 1 and 4 remain implemented with external validation pending. Tasks 2 and 5 remain partially completed. Task 2 now rejects offline orders in the Admin Razorpay reconciliation route. The completed and verified entries for coupon Tasks 3 and 6 are preserved. [Recovery and verification report](evidence/task-9-final/coupon-campaign-recovery-20261128/REPORT.md) · [Task 2 patch](patches/task9-coupon-reconciliation-online-only.patch)
+
+
+## Coupon master campaign checkpoint
+
+Coupon Tasks 1 and 4 are IMPLEMENTED — EXTERNAL VALIDATION PENDING. Tasks 2 and 5 are PARTIALLY COMPLETED. Protected Tasks 3 and 6 remain COMPLETED AND VERIFIED. [Campaign report](evidence/task-9-final/coupon-master-campaign-20261128/FINAL-REPORT.md)

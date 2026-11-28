@@ -1,0 +1,217 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -4977,14 +4977,18 @@
+ 
+     async def apply(session):
+         previous = await db.financial_audit.find_one({"_id": key}, session=session)
+-        if previous:
+-            if previous["coupon_code"] != code or previous["amount_paise"] != body.amount_paise:
+-                raise HTTPException(409, "Evidence reference is already associated with another entry.")
+-            return previous["result"]
++        if previous and (previous["coupon_code"] != code or previous["amount_paise"] != body.amount_paise):
++            raise HTTPException(409, "Evidence reference is already associated with another entry.")
+         campaign = await db.financial_policy_drafts.find_one({"_id": f"coupon:{code}", "activation.brand_id": {"$type": "string"}}, session=session)
+         if not campaign:
+             raise HTTPException(404, "Brand campaign not found.")
+         result = await _coupon_brand_reconciliation(campaign, session)
++        if previous:
++            if previous["brand_id"] != result["brand_id"]:
++                raise HTTPException(409, "Claim does not match the campaign's funding owner.")
++            if await db.financial_audit.find_one({"_id": f"{key}:review:rejected"}, session=session):
++                result["claim_status"] = "rejected"
++            return result
+         pending = result["claimed_evidence_paise"] + body.amount_paise
+         if pending > result["net_liability_paise"]:
+             raise HTTPException(409, "Claimed amount exceeds the outstanding brand liability.")
+@@ -5551,6 +5555,25 @@
+         return self
+ 
+ 
++def _coupon_verified_refund_summary(order, payment):
++    if any(record.get("refund_status") == "refund_reconciliation_required" for record in (order, payment)):
++        return None
++    records = payment.get("provider_refunds")
++    if not isinstance(records, dict):
++        return None
++    try:
++        total_paise = amount_to_paise(order.get("total"))
++        if amount_to_paise(payment.get("amount")) != total_paise:
++            return None
++        summary = summarize_provider_refunds(list(records.values()), total_paise)
++    except ValueError:
++        return None
++    completed = summary["completed_paise"]
++    if completed == order.get("refunded_amount_paise") == payment.get("refunded_amount_paise"):
++        return summary
++    return None
++
++
+ def _coupon_refund_line_allocation(coupon, indexes, quantities, *, include_tax=False):
+     funded = coupon.get("item_funding_paise", {})
+     if not set(indexes) <= set(funded):
+@@ -5601,6 +5624,7 @@
+     requested = body.original_line_quantities
+     collection = _coupon_orders(channel)
+     payments = db.restaurant_payments if channel == "restaurant" else db.grocery_payments
++    order_id = str(oid)
+     event_key = f"coupon-partial:{channel}:{order_id}:{body.refund_id}"
+ 
+     async def apply(session):
+@@ -5616,10 +5640,10 @@
+         net_items, funding, quantities, fully_refunded = _coupon_refund_line_allocation(coupon, indexes, requested, include_tax=body.include_original_item_tax)
+         payment = await payments.find_one({"order_id": order_id, "status": "paid", "currency": "INR",
+             "customer_id": order["customer_id"], "gateway_payment_id": {"$type": "string", "$ne": ""}}, session=session)
+-        reference = ((payment or {}).get("provider_refunds") or {}).get(body.refund_id) or {}
+-        if (not payment or amount_to_paise(payment["amount"]) != amount_to_paise(order["total"])
+-                or reference.get("status") not in {"processed", "refunded"} or net_items <= 0
+-                or reference.get("amount") != net_items):
++        summary = _coupon_verified_refund_summary(order, payment) if payment else None
++        reference = next((entry for entry in summary["refunds"] if entry["id"] == body.refund_id), None) if summary else None
++        if (not reference or reference["status"] not in {"processed", "refunded"}
++                or reference["amount"] != net_items):
+             raise HTTPException(409, "Verified refund does not match the original net line amounts. Review tax or other adjustments separately.")
+         amount = sum(funding.values())
+         if amount <= 0 or amount + coupon.get("partially_released_paise", 0) > coupon["discount_paise"]:
+@@ -8853,16 +8877,9 @@
+             "status": "paid", "currency": "INR", "gateway_payment_id": {"$type": "string", "$ne": ""}})
+         if payment and money(payment["amount"]) == money(order["total"]):
+             paid = amount_to_paise(payment["amount"])
+-            records = payment.get("provider_refunds")
+-            if isinstance(records, dict) and order.get("refund_status") != "refund_reconciliation_required":
+-                try:
+-                    summary = summarize_provider_refunds(list(records.values()), paid)
+-                    completed = summary["completed_paise"]
+-                    if (completed > 0 and completed == order.get("refunded_amount_paise")
+-                            and completed == payment.get("refunded_amount_paise")):
+-                        refunded = completed
+-                except ValueError:
+-                    pass
++            summary = _coupon_verified_refund_summary(order, payment)
++            if summary:
++                refunded = summary["completed_paise"] or None
+     elif order.get("payment_status") == "cash_collected" and await _verified_coupon_cod_collection(order, "restaurant"):
+         paid = amount_to_paise(order["total"])
+     return {"receipt_reference": f"coupon-receipt:{oid}", "document_type": "order_receipt",
+@@ -9689,13 +9706,29 @@
+             "result": result, "created_at": now_utc()})
+         return result
+ 
+-    if coupon["state"] == "spent":
+-        return await record("verified_redeemed")
+     if coupon["state"] == "released":
+         return await record("verified_released")
+     payments = db.restaurant_payments if channel == "restaurant" else db.grocery_payments
+-    payment = await payments.find_one({"order_id": str(oid), "customer_id": order["customer_id"],
+-                                       "gateway": "razorpay", "currency": "INR"})
++    payment_query = {"order_id": str(oid), "customer_id": order["customer_id"], "gateway": "razorpay", "currency": "INR"}
++    if coupon["state"] == "spent":
++        payment = await payments.find_one({
++            **payment_query, "status": "paid",
++            "gateway_payment_id": {"$regex": r"^[A-Za-z0-9_-]{1,128}$"},
++            "gateway_order_id": {"$regex": r"^[A-Za-z0-9_-]{1,128}$"},
++        })
++        if (not payment or order.get("payment_status") != "paid" or order.get("payment_reconciliation_required")
++                or order.get("refund_status") in {"refunded", "refund_reconciliation_required"}
++                or payment.get("refund_status") in {"refunded", "refund_reconciliation_required"}):
++            return await record("reconciliation_required", "recorded_capture_requires_review")
++        try:
++            matching_amount = amount_to_paise(payment.get("amount")) == amount_to_paise(order.get("total"))
++        except ValueError:
++            matching_amount = False
++        if not matching_amount:
++            return await record("reconciliation_required", "recorded_capture_amount_mismatch")
++        return await record("verified_redeemed")
++
++    payment = await payments.find_one(payment_query)
+     if not payment or not payment.get("gateway_order_id"):
+         return await record("reconciliation_required", "gateway_intent_not_linked")
+     try:
+@@ -9710,7 +9743,11 @@
+         await record("reconciliation_required", "capture_mismatch")
+         raise HTTPException(409, "Captured payment evidence does not match the order. The reservation remains held.")
+     commit = _commit_restaurant_capture if channel == "restaurant" else _mark_grocery_paid
+-    fresh = await commit(oid, payment, captures[0]["id"], "TEST provider capture reconciled")
++    try:
++        fresh = await commit(oid, payment, captures[0]["id"], "TEST provider capture reconciled")
++    except HTTPException:
++        await record("reconciliation_required", "capture_commit_rejected")
++        raise
+     return await record("verified_redeemed" if fresh and fresh["coupon_redemption"]["state"] == "spent"
+                         else "reconciliation_required")
+ 
+--- a/backend/tests/test_task9_coupon_checkout.py
++++ b/backend/tests/test_task9_coupon_checkout.py
+@@ -536,6 +536,9 @@
+                 rejected = {**review, "status": "rejected"}
+                 replays = await asyncio.gather(*(post(settlement + "/review", rejected, "admin") for _ in range(2)))
+                 assert all(r.status_code == 200 and r.json()["status"] == "rejected" for r in replays)
++                rejected_claim = await post(settlement, proof, "admin")
++                assert rejected_claim.json()["claim_status"] == "rejected", rejected_claim.text
++                assert rejected_claim.json()["claimed_evidence_paise"] == 0
+                 assert (await post(settlement, {"evidence_reference": "fixture-replacement-proof",
+                                               "amount_paise": 2000}, "admin")).status_code == 200
+ 
+@@ -578,6 +581,20 @@
+                 assert refunded_receipt["confirmed_refunded_paise"] == 1234
+                 assert refunded_receipt["lines"] == paid_receipt["lines"]
+                 assert refunded_receipt["receipt_reference"] == paid_receipt["receipt_reference"]
++                await db.restaurant_payments.update_one({"_id": rest_payment["_id"]},
++                    {"$set": {"refund_status": "refund_reconciliation_required"}})
++                disputed = (await http.get(f"/api/restaurant/orders/{rest_oid}/coupon-receipt",
++                                           headers=auth["second"])).json()
++                assert disputed["confirmed_refunded_paise"] is None
++                assert disputed["lines"] == paid_receipt["lines"]
++                remaining_cash = round(rest_pending["total"] * 100) - 1234
++                for _ in range(2):
++                    await server._apply_restaurant_refund_webhook_transactionally(
++                        rest_payment["_id"], rest_oid, "refund-remainder", remaining_cash, "processed")
++                fully_refunded = (await http.get(f"/api/restaurant/orders/{rest_oid}/coupon-receipt",
++                                                 headers=auth["second"])).json()
++                assert fully_refunded["confirmed_refunded_paise"] == round(rest_pending["total"] * 100)
++                assert fully_refunded["lines"] == paid_receipt["lines"]
+ 
+                 await server._mark_restaurant_payment_failed(rest_payment["_id"], rest_oid)
+                 assert (await db.restaurant_orders.find_one({"_id": rest_oid}))["payment_status"] == "paid"
+@@ -651,6 +668,10 @@
+                     captured = await asyncio.gather(*(post(reconcile, {}, "admin") for _ in range(2)))
+                     assert all(r.status_code == 200 and r.json()["state"] == "verified_redeemed" for r in captured)
+                 assert await db.financial_audit.count_documents({"coupon_code": "MIXONLINE", "event": "captured"}) == 1
++                assert (await post(reconcile, {}, "admin")).json()["state"] == "verified_redeemed"
++                await db.grocery_payments.update_one({"_id": pay["_id"]}, {"$set": {"amount": 1}})
++                assert (await post(reconcile, {}, "admin")).json()["state"] == "reconciliation_required"
++                await db.grocery_payments.update_one({"_id": pay["_id"]}, {"$set": {"amount": pay["amount"]}})
+ 
+                 # Provider fixtures carry verified cash amount, never the coupon benefit.
+                 await db.orders.update_one({"_id": oid}, {"$set": {"status": "cancelled"}})
+@@ -662,6 +683,11 @@
+                 allocation = {"refund_id": "refund_part", "original_line_quantities": {"0": 1}}
+                 assert (await post(partial_path, allocation, "first")).status_code == 403
+                 assert (await post(partial_path, {**allocation, "refund_id": "unknown"}, "admin")).status_code == 409
++                await db.orders.update_one({"_id": oid}, {"$set": {"refund_status": "refund_reconciliation_required"}})
++                assert (await post(partial_path, allocation, "admin")).status_code == 409
++                assert await db.financial_audit.count_documents({"coupon_code": "MIXONLINE", "event": "partially_released"}) == 0
++                await db.orders.update_one({"_id": oid}, {"$set": {"refund_status": "partially_refunded"}})
++                assert (await post(partial_path, {**allocation, "include_original_item_tax": True}, "admin")).status_code == 409
+                 partials = await asyncio.gather(*(post(partial_path, allocation, "admin") for _ in range(2)))
+                 assert all(r.status_code == 200 and r.json()["restored_funding_paise"] == {"advertiser": 300, "come_in": 200}
+                            and r.json()["customer_cash_change_paise"] == 0 for r in partials)
+@@ -669,6 +695,9 @@
+                 mix_recon = "/api/admin/financial/grocery-coupons/MIXONLINE/reconciliation"
+                 assert (await http.get(mix_recon, headers=auth["admin"])).json()["status"] == "balanced"
+                 assert await db.financial_audit.count_documents({"coupon_code": "MIXONLINE", "event": "partially_released"}) == 1
++                brand_mix_path = "/api/admin/financial/coupons/MIXONLINE/brand-settlement"
++                brand_after_partial = (await http.get(brand_mix_path, headers=auth["admin"])).json()
++                assert brand_after_partial["net_liability_paise"] == 900
+                 await server._apply_grocery_refund_transactionally(pay["_id"], oid, "refund_part_2", 9500, "processed")
+                 second_unit = {**allocation, "refund_id": "refund_part_2"}
+                 assert (await post(partial_path, second_unit, "admin")).json()["restored_budget_paise"] == 500
+@@ -680,6 +709,9 @@
+                     await server._apply_grocery_refund_transactionally(pay["_id"], oid, "refund_full_remainder", net_paise - 19000, "processed")
+                 assert (await db.orders.find_one({"_id": oid}))["coupon_redemption"]["state"] == "released"
+                 assert await db.financial_audit.count_documents({"coupon_code": "MIXONLINE", "event": "released"}) == 1
++                brand_after_full = (await http.get(brand_mix_path, headers=auth["admin"])).json()
++                assert brand_after_full["net_liability_paise"] == 0
++                assert brand_after_full["verified_settled_paise"] == 0
+                 assert (await db.financial_policy_drafts.find_one({"_id": "coupon:MIXONLINE"}))["spent_paise"] == 0
+                 assert (await http.get(mix_recon, headers=auth["admin"])).json()["status"] == "balanced"
+                 expired = await online("first", 0, "coupon-expiry-fixture")

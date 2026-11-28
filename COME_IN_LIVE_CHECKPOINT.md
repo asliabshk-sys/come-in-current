@@ -1033,3 +1033,8 @@ Continued from `9cb6793b8a9a8ac7594708acdb27904dac0411ed` on `work`. Apply `patc
 ## Coupon campaign recovery — 28 November 2026
 
 Recovered the coupon application in `/workspace/coupon-recovered` from the verified 22 November archive and ordered patches at GitHub `work` checkpoint `90c3eebc35c1be1f3984c23a5f543581df80e413`. The restored application includes the final evidence-reconciliation patch and the new Task 2 guard against offline orders entering Admin Razorpay reconciliation. [Recovery and verification report](evidence/task-9-final/coupon-campaign-recovery-20261128/REPORT.md) · [Task 2 patch](patches/task9-coupon-reconciliation-online-only.patch)
+
+
+## Coupon master campaign checkpoint
+
+The recovery commit `519394af84ea54820b2f7bf5b58fb4c64515c20d` was verified on GitHub before implementation. The tested application is at `/workspace/coupon-recovered`. Replay the final ordered patch list from the campaign report to reconstruct it. [Campaign report](evidence/task-9-final/coupon-master-campaign-20261128/FINAL-REPORT.md)

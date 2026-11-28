@@ -1037,3 +1037,8 @@ Continued from `9cb6793b8a9a8ac7594708acdb27904dac0411ed` on `work`. Apply `patc
 Reconstructed the application twice and matched the recovered backend and frontend files. Reproduced the reconciliation misclassification for an offline Restaurant order and verified the guard for Restaurant pickup and Grocery COD. Used synthetic accounts and an isolated local MongoDB replica set. [Recovery and verification report](evidence/task-9-final/coupon-campaign-recovery-20261128/REPORT.md) · [Task 2 patch](patches/task9-coupon-reconciliation-online-only.patch)
 
 Fresh full regression had 710 passes, zero failures and one object-storage skip. The focused suite had 77 passes, both restart checks passed, and TypeScript, targeted ESLint and Expo web export passed. The local changes are uncommitted.
+
+
+## Coupon master campaign checkpoint
+
+Fresh final verification had 710 backend passes, zero failures and one object-storage skip, 77 focused passes, three restart checks, TypeScript, targeted ESLint and Expo web export. The final patch tightens receipt, payment, brand claim and partial refund evidence checks. [Campaign report](evidence/task-9-final/coupon-master-campaign-20261128/FINAL-REPORT.md)

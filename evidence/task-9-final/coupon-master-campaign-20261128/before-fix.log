@@ -1,0 +1,162 @@
+...F                                                                     [100%]
+=================================== FAILURES ===================================
+____________ test_grocery_coupon_budget_and_cancellation_are_atomic ____________
+backend/tests/test_task9_coupon_checkout.py:730: in test_grocery_coupon_budget_and_cancellation_are_atomic
+    asyncio.run(run())
+../come-in-tools/python/cpython-3.11.18-linux-x86_64-gnu/lib/python3.11/asyncio/runners.py:190: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+../come-in-tools/python/cpython-3.11.18-linux-x86_64-gnu/lib/python3.11/asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../come-in-tools/python/cpython-3.11.18-linux-x86_64-gnu/lib/python3.11/asyncio/base_events.py:654: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+backend/tests/test_task9_coupon_checkout.py:540: in run
+    assert rejected_claim.json()["claim_status"] == "rejected", rejected_claim.text
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   KeyError: 'claim_status'
+------------------------------ Captured log call -------------------------------
+ERROR    comein:server.py:6013 Grocery transactional order failed
+Traceback (most recent call last):
+  File "/workspace/coupon-recovered/backend/server.py", line 5982, in create_order
+    prior_response = await run_transaction(client, apply)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/coupon-recovered/backend/mongo_transactions.py", line 76, in run_transaction
+    return await session.with_transaction(commit_with_retry)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/motor/core.py", line 473, in with_transaction
+    ret = await coro(self)
+          ^^^^^^^^^^^^^^^^
+  File "/workspace/coupon-recovered/backend/mongo_transactions.py", line 57, in commit_with_retry
+    result = await callback(session)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/coupon-recovered/backend/server.py", line 5977, in apply
+    await _record_grocery_coupon_event(session, order_doc, coupon, order_doc["coupon_redemption"]["state"])
+  File "/workspace/coupon-recovered/backend/tests/test_task9_coupon_checkout.py", line 157, in fail
+    raise RuntimeError("fixture failure after stock decrement")
+RuntimeError: fixture failure after stock decrement
+ERROR    comein:server.py:6133 Grocery order cancellation transaction failed
+Traceback (most recent call last):
+  File "/workspace/coupon-recovered/backend/server.py", line 6129, in _cancel_grocery_order
+    return await run_transaction(client, apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/coupon-recovered/backend/mongo_transactions.py", line 76, in run_transaction
+    return await session.with_transaction(commit_with_retry)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/motor/core.py", line 473, in with_transaction
+    ret = await coro(self)
+          ^^^^^^^^^^^^^^^^
+  File "/workspace/coupon-recovered/backend/mongo_transactions.py", line 57, in commit_with_retry
+    result = await callback(session)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/coupon-recovered/backend/server.py", line 6125, in apply
+    await _record_grocery_coupon_event(session, order, coupon, "released", actor_id=actor.get("id"))
+  File "/workspace/coupon-recovered/backend/tests/test_task9_coupon_checkout.py", line 234, in fail_after_release
+    raise RuntimeError("fixture failure after coupon release")
+RuntimeError: fixture failure after coupon release
+ERROR    comein:server.py:6963 Order replacement transaction failed
+Traceback (most recent call last):
+  File "/workspace/coupon-recovered/backend/server.py", line 6959, in _run_replacement_transaction
+    return await run_transaction(client, callback)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/coupon-recovered/backend/mongo_transactions.py", line 76, in run_transaction
+    return await session.with_transaction(commit_with_retry)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/motor/core.py", line 473, in with_transaction
+    ret = await coro(self)
+          ^^^^^^^^^^^^^^^^
+  File "/workspace/coupon-recovered/backend/mongo_transactions.py", line 57, in commit_with_retry
+    result = await callback(session)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/coupon-recovered/backend/server.py", line 5741, in apply
+    await db.financial_audit.insert_one(
+  File "/workspace/come-in-tools/python/cpython-3.11.18-linux-x86_64-gnu/lib/python3.11/concurrent/futures/thread.py", line 58, in run
+    result = self.fn(*self.args, **self.kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/pymongo/synchronous/collection.py", line 875, in insert_one
+    self._insert_one(
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/pymongo/synchronous/collection.py", line 815, in _insert_one
+    self._database.client._retryable_write(
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/pymongo/synchronous/mongo_client.py", line 2099, in _retryable_write
+    return self._retry_with_session(retryable, func, s, bulk, operation, operation_id)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/pymongo/synchronous/mongo_client.py", line 1969, in _retry_with_session
+    return self._retry_internal(
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/pymongo/_csot.py", line 126, in csot_wrapper
+    return func(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/pymongo/synchronous/mongo_client.py", line 2022, in _retry_internal
+    ).run()
+      ^^^^^
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/pymongo/synchronous/mongo_client.py", line 2890, in run
+    res = self._read() if self._is_read else self._write()
+                                             ^^^^^^^^^^^^^
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/pymongo/synchronous/mongo_client.py", line 3103, in _write
+    return self._func(self._session, conn, self._retryable)  # type: ignore
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/pymongo/synchronous/collection.py", line 813, in _insert_command
+    _check_write_command_response(result)
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/pymongo/helpers_shared.py", line 365, in _check_write_command_response
+    _raise_last_write_error(write_errors)
+  File "/workspace/come-in-tools/py311/lib/python3.11/site-packages/pymongo/helpers_shared.py", line 335, in _raise_last_write_error
+    raise DuplicateKeyError(error.get("errmsg"), 11000, error)
+pymongo.errors.DuplicateKeyError: E11000 duplicate key error collection: comein_disposable_coupon_9f59724bd3a54175974e46f770b775a2.financial_audit index: _id_ dup key: { _id: "coupon-cod-refund:grocery:6b0b09f8b5c590a88584dc3a:fixture-first:payout-claim" }, full error: {'index': 0, 'code': 11000, 'errmsg': 'E11000 duplicate key error collection: comein_disposable_coupon_9f59724bd3a54175974e46f770b775a2.financial_audit index: _id_ dup key: { _id: "coupon-cod-refund:grocery:6b0b09f8b5c590a88584dc3a:fixture-first:payout-claim" }', 'keyPattern': {'_id': 1}, 'keyValue': {'_id': 'coupon-cod-refund:grocery:6b0b09f8b5c590a88584dc3a:fixture-first:payout-claim'}}
+=============================== warnings summary ===============================
+tests/test_task9_coupon_checkout.py::test_global_coupon_item_base_preserves_other_components[percentage-value0-5000]
+  /workspace/come-in-tools/py311/lib/python3.11/site-packages/starlette/formparsers.py:12: PendingDeprecationWarning: Please use `import python_multipart` instead.
+    import multipart
+
+tests/test_task9_coupon_checkout.py::test_global_coupon_item_base_preserves_other_components[percentage-value0-5000]
+  /workspace/coupon-recovered/backend/server.py:11028: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+tests/test_task9_coupon_checkout.py::test_global_coupon_item_base_preserves_other_components[percentage-value0-5000]
+tests/test_task9_coupon_checkout.py::test_global_coupon_item_base_preserves_other_components[percentage-value0-5000]
+tests/test_task9_coupon_checkout.py::test_global_coupon_item_base_preserves_other_components[percentage-value0-5000]
+tests/test_task9_coupon_checkout.py::test_global_coupon_item_base_preserves_other_components[percentage-value0-5000]
+  /workspace/come-in-tools/py311/lib/python3.11/site-packages/fastapi/applications.py:4495: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)
+
+tests/test_task9_coupon_checkout.py::test_global_coupon_item_base_preserves_other_components[percentage-value0-5000]
+  /workspace/coupon-recovered/backend/server.py:11175: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+tests/test_task9_coupon_checkout.py::test_global_coupon_item_base_preserves_other_components[percentage-value0-5000]
+  /workspace/coupon-recovered/backend/server.py:11184: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("shutdown")
+
+tests/test_task9_coupon_checkout.py::test_global_coupon_item_base_preserves_other_components[percentage-value0-5000]
+  /workspace/coupon-recovered/backend/server.py:12261: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED backend/tests/test_task9_coupon_checkout.py::test_grocery_coupon_budget_and_cancellation_are_atomic
+1 failed, 3 passed, 9 warnings in 2.42s
