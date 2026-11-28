@@ -1028,3 +1028,8 @@ Owner continuation authorization for coupon Tasks 1, 2, 4 and 5 is recorded. Add
 ## Task 9 coupon evidence reconciliation — 28 November 2026
 
 Continued from `9cb6793b8a9a8ac7594708acdb27904dac0411ed` on `work`. Apply `patches/task9-coupon-evidence-reconciliation.patch` after the previous four-workstream patch. Restaurant receipts now report verified recorded refunds, Admin TEST reconciliation records its dispositions, sponsor settlement claims support recorded review and rejection, and COD approvals accept uniquely linked pending payout claims. See [implementation and recovery](evidence/task-9-final/coupon-six-tasks-20261128/IMPLEMENTATION.md), [executed tests](evidence/task-9-final/coupon-six-tasks-20261128/TESTS.md) and [external prerequisites](evidence/task-9-final/coupon-six-tasks-20261128/EXTERNAL-VALIDATION.md).
+
+
+## Coupon campaign recovery — 28 November 2026
+
+Recovered the coupon application in `/workspace/coupon-recovered` from the verified 22 November archive and ordered patches at GitHub `work` checkpoint `90c3eebc35c1be1f3984c23a5f543581df80e413`. The restored application includes the final evidence-reconciliation patch and the new Task 2 guard against offline orders entering Admin Razorpay reconciliation. [Recovery and verification report](evidence/task-9-final/coupon-campaign-recovery-20261128/REPORT.md) · [Task 2 patch](patches/task9-coupon-reconciliation-online-only.patch)

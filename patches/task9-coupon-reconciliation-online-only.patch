@@ -1,0 +1,29 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -9676,6 +9676,10 @@
+     coupon = (order or {}).get("coupon_redemption") or {}
+     if not coupon:
+         raise HTTPException(404, "Coupon order not found.")
++    online_method = "razorpay" if channel == "restaurant" else "online_razorpay"
++    if order.get("payment_method") != online_method:
++        raise HTTPException(409, "This order does not use Razorpay.")
++
+     async def record(state, reason=None):
+         result = {"state": state}
+         if reason:
+--- a/backend/tests/test_task9_coupon_checkout.py
++++ b/backend/tests/test_task9_coupon_checkout.py
+@@ -501,6 +501,13 @@
+                 assert ordered.status_code == 200, ordered.text
+                 rorder = ordered.json()
+                 assert rorder["coupon_invoice_breakdown"] == priced["coupon_invoice_breakdown"]
++                for channel, order_id in (("restaurant", rorder["id"]), ("grocery", shop_order.json()["id"])):
++                    offline_reconcile = f"/admin/financial/coupons/{channel}/{order_id}/reconcile-payment"
++                    denied = await post(offline_reconcile, {}, "admin")
++                    assert denied.status_code == 409, denied.text
++                    assert not await db.financial_audit.find_one({
++                        "action": "coupon_payment_reconciled", "order_id": order_id, "order_kind": channel,
++                    })
+                 receipt_path = f"/api/restaurant/orders/{rorder['id']}/coupon-receipt"
+                 receipt = (await http.get(receipt_path, headers=auth["first"])).json()
+                 assert receipt["document_type"] == "order_receipt" and receipt["confirmed_paid_paise"] is None

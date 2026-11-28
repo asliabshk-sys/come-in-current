@@ -1030,3 +1030,10 @@ Owner continuation authorization for coupon Tasks 1, 2, 4 and 5 is recorded. Add
 ## Task 9 coupon evidence reconciliation — 28 November 2026
 
 Continued from `9cb6793b8a9a8ac7594708acdb27904dac0411ed` on `work`. Apply `patches/task9-coupon-evidence-reconciliation.patch` after the previous four-workstream patch. Restaurant receipts now report verified recorded refunds, Admin TEST reconciliation records its dispositions, sponsor settlement claims support recorded review and rejection, and COD approvals accept uniquely linked pending payout claims. See [implementation and recovery](evidence/task-9-final/coupon-six-tasks-20261128/IMPLEMENTATION.md), [executed tests](evidence/task-9-final/coupon-six-tasks-20261128/TESTS.md) and [external prerequisites](evidence/task-9-final/coupon-six-tasks-20261128/EXTERNAL-VALIDATION.md).
+
+
+## Coupon campaign recovery — 28 November 2026
+
+Reconstructed the application twice and matched the recovered backend and frontend files. Reproduced the reconciliation misclassification for an offline Restaurant order and verified the guard for Restaurant pickup and Grocery COD. Used synthetic accounts and an isolated local MongoDB replica set. [Recovery and verification report](evidence/task-9-final/coupon-campaign-recovery-20261128/REPORT.md) · [Task 2 patch](patches/task9-coupon-reconciliation-online-only.patch)
+
+Fresh full regression had 710 passes, zero failures and one object-storage skip. The focused suite had 77 passes, both restart checks passed, and TypeScript, targeted ESLint and Expo web export passed. The local changes are uncommitted.
