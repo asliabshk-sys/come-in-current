@@ -1094,3 +1094,7 @@ Owner approved **GLOBAL COUPON DISCOUNT BASE POLICY** on 28 November 2026. Item-
 ### 28 November 2026 — Approved six-task coupon integration
 
 Owner approved the six coupon tasks. The source now supports Restaurant coupon receipts, cash and online coupon accounting, shop and brand/mixed liabilities, verified provider restoration, COD review basis and server-side rejection. Remaining gaps include terminal uncertain-intent handling and verified COD refund execution. Apply `patches/task9-six-coupon-workflows.patch` after the global item-base patch. [Policy register](evidence/task-9-final/coupon-six-tasks-20261128/POLICY-REGISTER.md) · [Test evidence](evidence/task-9-final/coupon-six-tasks-20261128/TESTS.md)
+
+### 28 November 2026 — Four-task coupon continuation
+
+Owner continuation authorization for coupon Tasks 1, 2, 4 and 5 is recorded. Added Restaurant receipt facts, TEST capture reconciliation, brand representative consent and settlement evidence, and quantity-based and COD refund accounting. Genuine provider, GST, sponsor and payout evidence remains pending. Apply `patches/task9-final-four-coupon-workflows.patch` after the six-task patch. [Implementation](evidence/task-9-final/coupon-six-tasks-20261128/IMPLEMENTATION.md) · [External validation](evidence/task-9-final/coupon-six-tasks-20261128/EXTERNAL-VALIDATION.md)

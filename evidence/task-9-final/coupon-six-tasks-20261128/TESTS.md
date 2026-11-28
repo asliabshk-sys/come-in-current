@@ -31,3 +31,24 @@ cd frontend
 ./node_modules/.bin/eslint app/admin.tsx app/seller/dashboard.tsx app/restaurant/checkout.tsx 'app/restaurant/orders/[id].tsx'
 EXPO_NO_TELEMETRY=1 EXPO_OFFLINE=1 EXPO_PUBLIC_BACKEND_URL=http://127.0.0.1:8301 CI=1 ./node_modules/.bin/expo export --platform web --output-dir /tmp/coupon-six-verified-web
 ```
+
+## Four-task continuation verification
+
+The expanded coupon, Restaurant pricing, transaction, payment race, refund/webhook and frontend-contract selection passed **77 tests**, with 0 failures and 0 skips. Both restart/replay checks passed. The first frontend run exposed synchronous React state resets in a new effect. A user-keyed component fixed the issue and preserved account isolation.
+
+The integration fixture verifies receipt ownership and stable receipt reference, original item/tax rows and recorded paid amounts, brand representative scoping and consent replay, settlement claim authorization/caps/idempotency, mocked read-only provider capture with no-evidence/network/mismatch cases, successive partial refunds of the same original line, exact funding and tax rounding, and multiple COD approvals bounded by recorded cash. It also retains legacy Grocery, shop funding, invalid scope, and authorization scenarios. All payment and payout data were disposable fixtures. Genuine Razorpay TEST access, professional GST/issuance, sponsor settlement, and COD payout remain pending. [External verification register](EXTERNAL-VALIDATION.md)
+
+```bash
+python -m pytest -q -n 0 --tb=short backend/tests/test_task9_*.py backend/tests/test_restaurant_pricing.py backend/tests/test_shared_system_integration_contract.py backend/tests/test_{grocery,restaurant}_capture_transaction_offline.py backend/tests/test_grocery_refund_local_integration.py backend/tests/test_restaurant_refund_webhook_transaction_offline.py backend/tests/test_payment_webhook_local_integration.py backend/tests/test_final_payment_transition_races.py
+python ../come-in-current/evidence/task-9-final/coupon-funding-20261123/restart.py
+mapfile -t suites < <(rg --files backend/tests | rg '/(test_.*|backend_test)\.py$' | rg -v '(test_preview_runtime_e2e|test_batch_5task_runtime)\.py$' | sort)
+python -m pytest -q -n 0 -ra --tb=short backend/tests/test_preview_runtime_e2e.py backend/tests/test_batch_5task_runtime.py "${suites[@]}"
+cd frontend
+./node_modules/.bin/tsc --noEmit
+./node_modules/.bin/eslint app/admin.tsx 'app/(tabs)/account.tsx' 'app/restaurant/orders/[id].tsx'
+EXPO_NO_TELEMETRY=1 EXPO_OFFLINE=1 EXPO_PUBLIC_BACKEND_URL=http://127.0.0.1:8303 CI=1 ./node_modules/.bin/expo export --platform web --output-dir /tmp/coupon-four-web-final
+```
+
+Full regression used a locally seeded disposable FastAPI and MongoDB instance on port 8303.
+
+Final full backend regression **710 passed, 0 failed, 1 skipped** in 130.49 seconds. The skip was unavailable external object storage at `backend/tests/backend_test.py:397`. Pytest reported 11 framework or dependency warnings. TypeScript, targeted ESLint and Expo web export passed after the frontend fix. Forward and reverse source patch checks passed.
