@@ -1,0 +1,1 @@
+PASS three accounts, bound/late-registration/expired/revoked/replayed invites, concurrent membership and list changes, roles, owned chat, consent withdrawal and leave, totals ₹150→₹130→₹100, persisted source records. Local report 14.27 ms, list write 8.71 ms, example family BSON 3378 bytes.
