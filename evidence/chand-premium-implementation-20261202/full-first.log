@@ -1,0 +1,103 @@
+.......................................................................s [ 10%]
+........................................................................ [ 20%]
+........................................................................ [ 30%]
+........................................................................ [ 40%]
+..................................................FF..F...FF............ [ 50%]
+........................................................................ [ 60%]
+........................................................................ [ 70%]
+........................................................................ [ 81%]
+........................................................................ [ 91%]
+...............................................................          [100%]
+=================================== FAILURES ===================================
+_____ test_index_inventory_includes_both_startup_initializers_exactly_once _____
+backend/tests/test_mongo_portability_tool.py:41: in test_index_inventory_includes_both_startup_initializers_exactly_once
+    assert len(specs) == 82
+E   AssertionError: assert 83 == 82
+E    +  where 83 = len([{'collection': 'notifications', 'keys': [('user_id', 1), ('created_at', -1)], 'options': {}, 'initializer': '_startup...ection': 'chand_feedback', 'keys': [('status', 1), ('created_at', -1)], 'options': {}, 'initializer': '_startup'}, ...])
+______________ test_spec_and_init_use_complete_82_index_inventory ______________
+backend/tests/test_mongo_portability_tool.py:52: in test_spec_and_init_use_complete_82_index_inventory
+    assert result["indexes_ensured"] == 82
+E   assert 83 == 82
+_____________ test_health_reports_all_82_indexes_and_index_status ______________
+backend/tests/test_mongo_portability_tool.py:105: in test_health_reports_all_82_indexes_and_index_status
+    assert result["indexes_expected"] == 82
+E   assert 83 == 82
+________ test_index_init_returns_only_after_all_declared_indexes_verify ________
+backend/tests/test_mongo_portability_tool.py:147: in test_index_init_returns_only_after_all_declared_indexes_verify
+    assert result["indexes_ensured"] == 82
+E   assert 83 == 82
+_ test_application_collection_inventory_includes_catalogue_audit_and_payment_collections _
+backend/tests/test_mongo_portability_tool.py:154: in test_application_collection_inventory_includes_catalogue_audit_and_payment_collections
+    assert len(collections) == 61
+E   AssertionError: assert 62 == 61
+E    +  where 62 = len({'addresses', 'advertisement_audit', 'advertisement_events', 'advertisements', 'agent_assist', 'announcements', ...})
+=============================== warnings summary ===============================
+../come-in-tools/py311/lib/python3.11/site-packages/starlette/formparsers.py:12
+  /workspace/come-in-tools/py311/lib/python3.11/site-packages/starlette/formparsers.py:12: PendingDeprecationWarning: Please use `import python_multipart` instead.
+    import multipart
+
+tests/test_grocery_refund_local_integration.py::test_local_grocery_refund_authorization_accounting_and_retry
+  /workspace/coupon-recovered/backend/server.py:11176: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @app.on_event("startup")
+
+tests/test_grocery_refund_local_integration.py::test_local_grocery_refund_authorization_accounting_and_retry
+tests/test_grocery_refund_local_integration.py::test_local_grocery_refund_authorization_accounting_and_retry
+tests/test_grocery_refund_local_integration.py::test_local_grocery_refund_authorization_accounting_and_retry
+tests/test_grocery_refund_local_integration.py::test_local_grocery_refund_authorization_accounting_and_retry
+  /workspace/come-in-tools/py311/lib/python3.11/site-packages/fastapi/applications.py:4495: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    return self.router.on_event(event_type)
+
+tests/test_grocery_refund_local_integration.py::test_local_grocery_refund_authorization_accounting_and_retry
+  /workspace/coupon-recovered/backend/server.py:11324: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @app.on_event("startup")
+
+tests/test_grocery_refund_local_integration.py::test_local_grocery_refund_authorization_accounting_and_retry
+  /workspace/coupon-recovered/backend/server.py:11333: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @app.on_event("shutdown")
+
+tests/test_grocery_refund_local_integration.py::test_local_grocery_refund_authorization_accounting_and_retry
+  /workspace/coupon-recovered/backend/server.py:12410: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @app.on_event("startup")
+
+tests/test_universal_catalogue_import_engine.py::test_pdf_text_adapter_preserves_page_provenance
+  /tmp/comein-coupon-run/catalogue/fitz/__init__.py:17: FutureWarning: The `fitz` API is deprecated and will be removed in future. Use `import pymupdf` instead.
+    warnings.warn(
+
+tests/test_universal_catalogue_import_engine.py::test_xls_signature_is_recognized_but_missing_xlrd_is_reported_cleanly
+  /workspace/coupon-recovered/backend/catalogue_import_engine.py:221: Pandas4Warning: The xlrd engine is deprecated and will be removed in a future version. Use the calamine engine instead, by setting engine='calamine'.
+    sheets = pd.read_excel(io.BytesIO(raw), sheet_name=None, dtype=object, engine="xlrd")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+SKIPPED [1] backend/tests/backend_test.py:397: Object storage unavailable
+FAILED backend/tests/test_mongo_portability_tool.py::test_index_inventory_includes_both_startup_initializers_exactly_once
+FAILED backend/tests/test_mongo_portability_tool.py::test_spec_and_init_use_complete_82_index_inventory
+FAILED backend/tests/test_mongo_portability_tool.py::test_health_reports_all_82_indexes_and_index_status
+FAILED backend/tests/test_mongo_portability_tool.py::test_index_init_returns_only_after_all_declared_indexes_verify
+FAILED backend/tests/test_mongo_portability_tool.py::test_application_collection_inventory_includes_catalogue_audit_and_payment_collections
+5 failed, 705 passed, 1 skipped, 11 warnings in 120.94s (0:02:00)
