@@ -1038,3 +1038,8 @@ Recovered the coupon application in `/workspace/coupon-recovered` from the verif
 ## Coupon master campaign checkpoint
 
 The recovery commit `519394af84ea54820b2f7bf5b58fb4c64515c20d` was verified on GitHub before implementation. The tested application is at `/workspace/coupon-recovered`. Replay the final ordered patch list from the campaign report to reconstruct it. [Campaign report](evidence/task-9-final/coupon-master-campaign-20261128/FINAL-REPORT.md)
+
+
+## Chand AI Phase 1 — 2 December 2026
+
+Chand AI Phase 1 is partially completed. The tested source is in /workspace/coupon-recovered. Apply the scoped Chand AI patch after the final coupon patch sequence. [Phase 1 report](evidence/chand-ui-phase1-20261202/REPORT.md)

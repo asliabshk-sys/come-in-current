@@ -278,3 +278,8 @@ Read the recovery report before continuing coupon Tasks 1, 2, 4 and 5. The usabl
 ## Coupon master campaign checkpoint
 
 Start from the remote `work` head and this final report. Reconstruct the application using the recorded final patch order as needed. Review the external evidence gates before changing financial behavior or enabling paths. [Campaign report](evidence/task-9-final/coupon-master-campaign-20261128/FINAL-REPORT.md)
+
+
+## Chand AI Phase 1 — 2 December 2026
+
+Review the Chand AI Phase 1 report and use the original artwork file when it is available. Preserve the existing text route, navigation, and provider API contract. [Phase 1 report](evidence/chand-ui-phase1-20261202/REPORT.md)

@@ -1112,3 +1112,8 @@ The source-access blocker was resolved using the sanitized archive and ordered c
 ## Coupon master campaign checkpoint
 
 The external gates are qualified GST and statutory issuance approval, Razorpay TEST capture and terminal-intent confirmation, independent sponsor authority and settlement, and independently verified COD payout and associated restoration. [Campaign report](evidence/task-9-final/coupon-master-campaign-20261128/FINAL-REPORT.md)
+
+
+## Chand AI Phase 1 — 2 December 2026
+
+The inline design was visible. A downloadable original Chand AI logo or reference source is needed to integrate exact artwork, and the Hinglish response preference has no dedicated field in the existing endpoint. [Phase 1 report](evidence/chand-ui-phase1-20261202/REPORT.md)

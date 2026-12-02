@@ -1231,3 +1231,8 @@ Coupon Tasks 1 and 4 remain implemented with external validation pending. Tasks 
 ## Coupon master campaign checkpoint
 
 Coupon Tasks 1 and 4 are IMPLEMENTED — EXTERNAL VALIDATION PENDING. Tasks 2 and 5 are PARTIALLY COMPLETED. Protected Tasks 3 and 6 remain COMPLETED AND VERIFIED. [Campaign report](evidence/task-9-final/coupon-master-campaign-20261128/FINAL-REPORT.md)
+
+
+## Chand AI Phase 1 — 2 December 2026
+
+Chand AI now has a sixth tab, a text-only screen, four persisted language choices, and shopping-list interactions. Original artwork integration is blocked pending the original downloadable asset. [Phase 1 report](evidence/chand-ui-phase1-20261202/REPORT.md)

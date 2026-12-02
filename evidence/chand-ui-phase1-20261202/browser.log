@@ -1,0 +1,4 @@
+PASS 320×568: six tabs in order, five existing routes, Chand entry and back, Hindi welcome, options and all four languages
+PASS 390×844: six tabs in order, five existing routes, Chand entry and back, Hindi welcome, options and all four languages
+PASS language and list persisted after reload, options populated draft, real local text API, long Hindi input and retry without duplicate messages
+PASS 430×932: six tabs in order, five existing routes, Chand entry and back, Hindi welcome, options and all four languages
