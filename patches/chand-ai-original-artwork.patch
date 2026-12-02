@@ -1,0 +1,71 @@
+--- a/frontend/app/chand.tsx
++++ b/frontend/app/chand.tsx
+@@ -1,4 +1,5 @@
+ import Feather from "@react-native-vector-icons/feather";
++import { Image } from "expo-image";
+ import { LinearGradient } from "expo-linear-gradient";
+ import { useRouter, useLocalSearchParams } from "expo-router";
+ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+@@ -37,6 +38,8 @@
+ type SupportTicket = { id: string; ref: string; category: string; message: string; status: string; order_id?: string; created_at?: string; financial_review?: { reasons: string[]; reward_status?: string; professional_tax_status?: string; admin_tax_status?: string; refund_status?: string; collection_status?: string; removal_quote?: { potential_refund_paise: number }; replacement_refund_quote?: { potential_refund_paise: number }; collection_quote?: { difference_paise: number } } };
+ const ROLE_KEYS: Record<RoleMode, string> = { customer: "chand.role.customer", shopkeeper: "chand.role.shopkeeper", restaurant: "chand.role.restaurant", services: "chand.role.services" };
+ const OPTION_ICONS = ["shopping-bag", "help-circle", "star", "credit-card", "list"] as const;
++const chandLogo = require("../assets/chand-ai/chand_ai_original_logo.png");
++const chandMascot = require("../assets/chand-ai/chand_ai_mascot_icon.png");
+ const CHAND_LANGUAGE_KEY = "@comein_chand_language_v1";
+ const MESSAGE_LIMIT = 300;
+ 
+@@ -455,7 +458,7 @@
+           onPress={() => router.canGoBack() ? router.back() : router.navigate("/(tabs)")} style={styles.back}>
+           <Feather name="arrow-left" size={20} color={colors.brandForest} />
+         </Pressable>
+-        <View style={styles.brandMark}><Feather name="moon" size={22} color={colors.brandForest} /></View>
++        <Image source={chandMascot} style={styles.brandMark} contentFit="contain" testID="chand-header-mascot" />
+         <Text style={styles.title}>Chand AI</Text>
+         <Pressable accessibilityRole="button" accessibilityLabel={copy.more} accessibilityState={{ expanded: moreOpen }}
+           onPress={() => setMoreOpen((open) => !open)} style={styles.back}>
+@@ -489,14 +492,13 @@
+         contentContainerStyle={styles.messages} keyboardShouldPersistTaps="handled">
+         {!messages.length && !helpOpen && (
+           <View testID="chand-welcome" style={[styles.welcome, !optionsOpen && styles.welcomeCentered]}>
+-            <View style={styles.heroMark}><Feather name="moon" size={58} color={colors.brandForest} /></View>
+-            <Text style={styles.heroTitle}>Chand AI</Text>
++            <Image source={chandLogo} style={styles.heroMark} contentFit="contain" accessibilityLabel="Chand AI" testID="chand-original-logo" />
+             <Text style={styles.welcomeText}>{copy.welcome}</Text>
+           </View>
+         )}
+         {messages.map((message) => (
+           <View key={message.id} testID={`chand-message-${message.from}`} style={[styles.messageRow, message.from === "user" && styles.userRow]}>
+-            {message.from === "assistant" && <View style={styles.miniMark}><Feather name="moon" size={14} color="#FFFFFF" /></View>}
++            {message.from === "assistant" && <Image source={chandMascot} style={styles.miniMark} contentFit="contain" testID="chand-assistant-mascot" />}
+             <View style={{ flexShrink: 1, minWidth: 0, gap: spacing.sm }}>
+               <View style={[styles.bubble, message.from === "user" ? styles.userBubble : styles.assistantBubble]}>
+                 <Text style={[styles.messageText, message.from === "user" && styles.userMessageText]}>{message.text}</Text>
+@@ -699,8 +701,7 @@
+   wave: { position: "absolute", top: 54, left: "-23%", width: "146%", height: 138, borderRadius: 999, backgroundColor: "#b5e9a234", transform: [{ rotate: "-12deg" }] },
+   welcome: { alignItems: "center", justifyContent: "center", gap: 8, paddingVertical: spacing.md },
+   welcomeCentered: { flex: 1 },
+-  heroMark: { width: 96, height: 96, borderRadius: 48, alignItems: "center", justifyContent: "center", backgroundColor: "#fff3a8" },
+-  heroTitle: { fontSize: 30, fontWeight: "900", fontStyle: "italic", color: colors.brandForest },
++  heroMark: { width: 140, maxWidth: "100%", height: 140 },
+   welcomeText: { maxWidth: 300, textAlign: "center", color: "#173519", fontSize: 18, lineHeight: 27, fontWeight: "700" },
+   optionsPanel: { marginTop: "auto", gap: 5, padding: 10, borderRadius: 20, backgroundColor: "#ebf7d9", borderWidth: 1, borderColor: "#fff" },
+   optionsHeading: { flexDirection: "row", alignItems: "center", gap: 8 },
+@@ -715,7 +716,7 @@
+   optionsButtonText: { color: "#fff", fontSize: 12, fontWeight: "700" },
+   composerRow: { flexDirection: "row", alignItems: "flex-end", gap: 7 },
+   back: { width: 38, height: 38, borderRadius: 19, backgroundColor: "#FFFFFFA8", alignItems: "center", justifyContent: "center" },
+-  brandMark: { width: 40, height: 40, borderRadius: 20, backgroundColor: "#fff3a8", alignItems: "center", justifyContent: "center", position: "relative" },
++  brandMark: { width: 40, height: 40 },
+   title: { flex: 1, fontSize: 23, fontWeight: "900", fontStyle: "italic", color: colors.brandForest },
+   modeWrap: { paddingTop: spacing.md, paddingBottom: spacing.sm, backgroundColor: colors.surface, borderBottomWidth: 1, borderBottomColor: colors.border },
+   sectionLabel: { marginHorizontal: spacing.lg, fontSize: 10, letterSpacing: 1, fontWeight: "900", color: colors.muted },
+@@ -728,7 +729,7 @@
+   messages: { padding: spacing.lg, gap: spacing.md, flexGrow: 1 },
+   messageRow: { flexDirection: "row", alignItems: "flex-end", gap: 7, maxWidth: "88%", alignSelf: "flex-start" },
+   userRow: { alignSelf: "flex-end", justifyContent: "flex-end" },
+-  miniMark: { width: 25, height: 25, borderRadius: 9, backgroundColor: colors.brandForest, alignItems: "center", justifyContent: "center", marginBottom: 2 },
++  miniMark: { width: 25, height: 25, marginBottom: 2 },
+   bubble: { paddingHorizontal: 14, paddingVertical: 11, borderRadius: 17, maxWidth: "100%" },
+   assistantBubble: { backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderBottomLeftRadius: 5 },
+   userBubble: { backgroundColor: colors.brandPrimary, borderBottomRightRadius: 5 },
