@@ -1,0 +1,756 @@
+--- a/frontend/app/chand.tsx
++++ b/frontend/app/chand.tsx
+@@ -1,3 +1,4 @@
++import { catalogOffers, matchesNeed, rankComparableOffers, shoppingIntent, type ShoppingOffer } from "@/src/lib/chand-shopping";
+ import Feather from "@react-native-vector-icons/feather";
+ import { Image } from "expo-image";
+ import { LinearGradient } from "expo-linear-gradient";
+@@ -18,9 +19,8 @@
+ 
+ import { api, resolveImage } from "@/src/lib/api";
+ import { Product } from "@/src/data/catalog";
+-import { formatAmount, isMeasured, lineAmount } from "@/src/lib/measure";
++import { amountError, formatAmount, isMeasured, lineAmount } from "@/src/lib/measure";
+ import { buildPartyPlanGroups, DEFAULT_PARTY_SERVING_ASSUMPTIONS, PARTY_OCCASION_SERVING_ASSUMPTIONS, type PartyNeed, type PartyServingAssumptions } from "@/src/lib/chand-party-planner";
+-import { ProductCard } from "@/src/components/ProductCard";
+ import { useCart } from "@/src/store/cart";
+ import { LANGUAGE_STORAGE_KEY, useT } from "@/src/i18n";
+ import { EN, TRANSLATIONS } from "@/src/i18n/translations";
+@@ -32,8 +32,9 @@
+ // Legacy DEMO label is now localized as chand.demo; Original Hindi brand welcome wording preserved in locale resources: "आपका अपना स्मार्ट साथी".
+ // Security reminder shown in localized help copy: Never share passwords, OTPs or payment credentials.
+ type RoleMode = "customer" | "shopkeeper" | "restaurant" | "services";
+-type Message = { id: string; from: "assistant" | "user"; text: string; products?: Product[] };
++type Message = { id: string; from: "assistant" | "user"; text: string; products?: Product[]; comparisons?: ShoppingOffer[][]; offers?: ShoppingOffer[] };
+ type ChandPlanLine = { product: Product; quantity: number; variantId?: string; verifiedTotal?: number; partyNeed?: PartyNeed };
++type AssistRequest = { id: string; ref: string; reason: string; status: string; updated_at?: string; shop_verification?: { state: string; confirmed_subtotal_paise?: number; listed_subtotal_paise: number; recorded_at: string; source: string } };
+ type SupportOrder = { id: string; ref?: string; status?: string; payment_status?: string; refund_status?: string; total?: number; restaurant_name?: string; created_at?: string; kind: "grocery" | "restaurant" };
+ type SupportTicket = { id: string; ref: string; category: string; message: string; status: string; order_id?: string; created_at?: string; financial_review?: { reasons: string[]; reward_status?: string; professional_tax_status?: string; admin_tax_status?: string; refund_status?: string; collection_status?: string; removal_quote?: { potential_refund_paise: number }; replacement_refund_quote?: { potential_refund_paise: number }; collection_quote?: { difference_paise: number } } };
+ const ROLE_KEYS: Record<RoleMode, string> = { customer: "chand.role.customer", shopkeeper: "chand.role.shopkeeper", restaurant: "chand.role.restaurant", services: "chand.role.services" };
+@@ -60,8 +61,8 @@
+   counts: { products: number; shops: number; restaurants: number; home_services: number };
+ };
+ 
+-function mapAssistantProducts(items: AssistantProduct[] = []): Product[] {
+-  return items.filter((item) => item.id && item.name && item.available !== false).map((item): Product => {
++function mapAssistantProducts(items: AssistantProduct[] = []) {
++  return items.filter((item) => item.id && item.name && item.available !== false).map((item): Product & { variants?: (NonNullable<Product["variants"]>[number] & { name?: string })[] } => {
+     const categoryId = item.category_id || "grocery";
+     return {
+       id: item.id, name: item.name, brand: item.brand || "", unit: item.unit || "unit",
+@@ -72,7 +73,7 @@
+       shopDeliveryAvailable: item.shop_delivery_available, shopPickupAvailable: item.shop_pickup_available,
+       sellBy: item.sell_by || "pack", measure: item.measure,
+       variants: (item.variants || []).filter((variant) => variant.id).map((variant) => ({
+-        id: variant.id, unit: variant.unit || item.unit || "unit", price: Number(variant.price_inr ?? variant.price ?? item.price_inr ?? item.price ?? 0),
++        id: variant.id, name: variant.name, unit: variant.unit || item.unit || "unit", price: Number(variant.price_inr ?? variant.price ?? 0),
+         mrp: (variant.mrp_inr ?? variant.mrp) == null ? undefined : Number(variant.mrp_inr ?? variant.mrp), stock: variant.stock, available: variant.available,
+       })),
+     };
+@@ -98,12 +99,22 @@
+ }
+ 
+ export default function ChandScreen({ inTab = false }: { inTab?: boolean }) {
++  const { user } = useAuth();
++  return <ChandWorkspace key={user?.id ?? "guest"} inTab={inTab} />;
++}
++
++function ChandWorkspace({ inTab }: { inTab: boolean }) {
+   const insets = useSafeAreaInsets();
+   const router = useRouter();
+   const styles = useStyles();
+   const { colors } = useTheme();
+   const { user } = useAuth();
+-  const { addProduct, setAmount } = useCart();
++  const { addProduct, setAmount, getQty, cartLines, unresolvedKeys } = useCart();
++  const shopperId = useRef<string | null>(user?.id ?? "guest");
++  useEffect(() => {
++    shopperId.current = user?.id ?? "guest";
++    return () => { shopperId.current = null; };
++  }, [user?.id]);
+   const { lang: appLanguage } = useT();
+   const [language, setLanguage] = useState<ChandLanguage | null>(null);
+   const [hasAppPreference, setHasAppPreference] = useState(false);
+@@ -134,6 +145,7 @@
+   const [draft, setDraft] = useState("");
+   const [sending, setSending] = useState(false);
+   const sendPending = useRef(false);
++  const oilClarification = useRef<string | null>(null);
+   const [requestError, setRequestError] = useState("");
+   const [retryQuery, setRetryQuery] = useState("");
+   const messageInputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
+@@ -170,6 +182,14 @@
+   const [partyGroups, setPartyGroups] = useState<ReturnType<typeof buildPartyPlanGroups>>([]);
+   const [partyLoading, setPartyLoading] = useState(false);
+   const [planRefreshing, setPlanRefreshing] = useState(false);
++  const transferPending = useRef(false);
++  const transferSnapshot = useRef({ planItems, cartLines, budgetCap });
++  useEffect(() => { transferSnapshot.current = { planItems, cartLines, budgetCap }; }, [planItems, cartLines, budgetCap]);
++  const [assistTarget, setAssistTarget] = useState<ChandPlanLine | null>(null);
++  const [assistList, setAssistList] = useState<{ owner: string; rows: AssistRequest[] } | null>(null);
++  const [assistNotice, setAssistNotice] = useState("");
++  const [assistBusy, setAssistBusy] = useState(false);
++  const assistPending = useRef(false);
+   const planLineAmount = (line: ChandPlanLine) => {
+     if (line.verifiedTotal !== undefined) return line.verifiedTotal;
+     if (isMeasured(line.product)) return lineAmount(line.product, line.quantity);
+@@ -178,7 +198,7 @@
+   };
+   const planTotal = useMemo(() => planItems.reduce((sum, line) => sum + planLineAmount(line), 0), [planItems]);
+ 
+-  const addToPlan = (product: Product, variantId?: string) => {
++  const addToPlan = (product: Product, variantId?: string, quantity?: number) => {
+     if (product.source !== "live" || !Number.isFinite(product.price) || product.price <= 0) {
+       setPlanNotice("Only current live catalog products can be added to this list.");
+       return;
+@@ -192,7 +212,7 @@
+       setPlanNotice("That product variant is currently unavailable.");
+       return;
+     }
+-    const initialQty = isMeasured(product) ? Number(product.measure?.min_qty || 250) : 1;
++    const initialQty = quantity ?? (isMeasured(product) ? Number(product.measure?.min_qty || 250) : 1);
+     setPlanItems((current) => {
+       const existing = current.find((line) => line.product.id === product.id && line.variantId === variantId);
+       if (existing) return current;
+@@ -248,8 +268,15 @@
+   };
+ 
+   const transferPlanToCart = async () => {
+-    if (!planItems.length || planRefreshing) return;
++    if (!planItems.length || transferPending.current) return;
+     if (budgetCap !== null && planTotal > budgetCap) { setPlanNotice("This list is above your budget. Reduce quantities or remove items before transferring."); return; }
++    const shops = new Set([...planItems.map(({ product }) => product.shopId), ...cartLines.map(({ product }) => product.shopId)]);
++    if (shops.size !== 1 || shops.has(undefined) || unresolvedKeys.length) {
++      setPlanNotice("Existing checkout requires one shop. Choose items from the same shop as your Cart and resolve older Cart items first.");
++      return;
++    }
++    transferPending.current = true;
++    const owner = user?.id ?? "guest";
+     setPlanRefreshing(true); setPlanNotice("Refreshing current catalog prices and stock…");
+     try {
+       const latestRows = await api.get<any[]>("/catalog/products", false);
+@@ -259,24 +286,36 @@
+         const current = latest.find((item) => item.id === line.product.id);
+         if (!current) throw new Error(`${line.product.name} is no longer available in the live catalog. Remove it or search again.`);
+         if (isMeasured(current) !== isMeasured(line.product)) throw new Error(`${current.name} changed its sale/quantity contract. Remove it and add the current catalog listing again.`);
++        const combined = getQty(current.id, line.variantId) + line.quantity;
++        if (!Number.isSafeInteger(line.quantity) || line.quantity <= 0) throw new Error("Review the list quantity.");
+         if (isMeasured(current)) {
++          if (amountError(current, combined)) throw new Error(`${current.name}: the combined Cart quantity is unavailable.`);
+           const quote = await api.post<{ line_total: number; qty: number }>("/grocery/measured-price", { product_id: current.id, qty: line.quantity });
+           if (quote.qty !== line.quantity || !Number.isFinite(quote.line_total)) throw new Error(`Could not verify the current measured price for ${current.name}.`);
+           refreshed.push({ ...line, product: current, verifiedTotal: Number(quote.line_total) });
+           continue;
+         } else if (line.variantId) {
+           const variant = current.variants?.find((item) => item.id === line.variantId);
+-          if (!variant || variant.available === false || Number(variant.stock ?? 0) < line.quantity) throw new Error(`${current.name} variant is unavailable or has insufficient stock.`);
+-        } else if (current.variants?.length || (current.stock !== undefined && current.stock < line.quantity)) {
++          if (!variant || variant.available === false || Number(variant.stock ?? 0) < combined || combined > 1000) throw new Error(`${current.name} variant is unavailable or has insufficient stock.`);
++        } else if (current.variants?.length || Number(current.stock ?? 0) < combined || combined > 1000) {
+           throw new Error(`${current.name} pack is unavailable or has insufficient stock. Refresh the list.`);
+         }
+         refreshed.push({ ...line, product: current });
+       }
+       const refreshedTotal = refreshed.reduce((sum, line) => sum + planLineAmount(line), 0);
++      if (owner !== shopperId.current || transferSnapshot.current.planItems !== planItems
++        || transferSnapshot.current.cartLines !== cartLines || transferSnapshot.current.budgetCap !== budgetCap)
++        throw new Error("The Cart or list changed. Review it before confirming again.");
++      if (refreshed.some((line) => !shops.has(line.product.shopId))) throw new Error("A listing changed shops. Choose it again.");
++      if (refreshed.some((line, index) => planLineAmount(line) !== planLineAmount(planItems[index]))) {
++        setPlanItems(refreshed);
++        setPlanNotice("Catalog prices changed. Review the latest list total and confirm again before adding items.");
++        return;
++      }
+       if (budgetCap !== null && refreshedTotal > budgetCap) throw new Error("Current catalog prices put this list above your budget. Review the updated prices before adding it to Cart.");
+       for (const line of refreshed) {
+         if (isMeasured(line.product)) {
+-          const error = setAmount(line.product, line.quantity);
++          const error = setAmount(line.product, getQty(line.product.id) + line.quantity);
+           if (error) throw new Error(`${line.product.name}: ${error}`);
+         } else {
+           for (let i = 0; i < line.quantity; i += 1) addProduct(line.product, line.variantId);
+@@ -286,7 +325,50 @@
+       setPlanItems([]);
+     } catch (error: any) {
+       setPlanNotice(error?.message || "The catalog could not be refreshed. Nothing was transferred; please retry.");
+-    } finally { setPlanRefreshing(false); }
++    } finally { transferPending.current = false; setPlanRefreshing(false); }
++  };
++
++  const refreshAssist = async () => {
++    if (!user) { setAssistNotice("Sign in to view your verification requests."); return; }
++    const owner = user.id;
++    try {
++      const rows = await api.get<AssistRequest[]>("/requests/assist/mine");
++      if (shopperId.current === owner) {
++        setAssistList({ owner, rows });
++        setAssistNotice(rows.length ? "" : "No verification requests yet.");
++      }
++    } catch {
++      if (shopperId.current === owner) setAssistNotice("Could not refresh verification requests.");
++    }
++  };
++
++  const requestShopVerification = async () => {
++    if (!user || !assistTarget?.product.shopId || assistPending.current) return;
++    const owner = user.id;
++    const { product, quantity, variantId } = assistTarget;
++    const variant = product.variants?.find((entry) => entry.id === variantId);
++    const amount = isMeasured(product) ? formatAmount(product, quantity) : `${quantity} × ${variant?.unit ?? product.unit}`;
++    assistPending.current = true;
++    setAssistBusy(true);
++    try {
++      const result = await api.post<AssistRequest>("/requests/assist", {
++        shop_id: product.shopId,
++        shopping_item: { product_id: product.id, variant_id: variantId ?? null, quantity,
++          listed_subtotal_paise: Math.round(planLineAmount(assistTarget) * 100) },
++        reason: `Check shop stock and price: ${product.name.slice(0, 160)} · ${amount.slice(0, 80)}`,
++        instructions: `Catalogue listing ${product.id}; variant ${variantId ?? "base"}; listed subtotal ₹${planLineAmount(assistTarget).toFixed(2)}. Please confirm current stock and price with the shop.`,
++      });
++      if (shopperId.current === owner) {
++        setAssistTarget(null);
++        await refreshAssist();
++        if (shopperId.current === owner) setAssistNotice(`Request ${result.ref} submitted. Shop verification is pending.`);
++      }
++    } catch {
++      if (shopperId.current === owner) setAssistNotice("Could not confirm submission. Check your requests before retrying.");
++    } finally {
++      assistPending.current = false;
++      setAssistBusy(false);
++    }
+   };
+ 
+   const submitChandFeedback = async () => {
+@@ -388,8 +470,11 @@
+     const clean = text.trim();
+     if (!clean || sendPending.current || clean.length > MESSAGE_LIMIT) return;
+     sendPending.current = true;
+-    const budgetMatch = clean.match(/(?:₹|rs\.?|rupees?)\s*(\d{1,6})/i) || clean.match(/budget[^0-9]{0,20}(\d{1,6})/i);
+-    if (budgetMatch) setBudgetCap(Number(budgetMatch[1]));
++    const entered = shoppingIntent(clean);
++    const followUp = oilClarification.current;
++    const intent = followUp && !entered.needs.length && !entered.list && !entered.action && !entered.compare
++      ? shoppingIntent(`${followUp} ${clean}`) : entered;
++    if (intent.cap !== null && intent.cap > 0) setBudgetCap(intent.cap);
+     if (!retry) {
+       setDraft("");
+       setMessages((current) => [...current, { id: `u-${Date.now()}`, from: "user", text: clean }]);
+@@ -399,6 +484,111 @@
+     setRequestError("");
+     setSending(true);
+     try {
++      const reply = (text: string, products?: Product[], comparisons?: ShoppingOffer[][], offers?: ShoppingOffer[]) =>
++        setMessages((current) => [...current, { id: `a-${Date.now()}`, from: "assistant", text, products, comparisons, offers }]);
++      if (/\border (?:status|help|tracking)\b|ऑर्डर.*(?:स्थिति|सहायता|कहाँ|तक)/iu.test(clean)) {
++        setHelpOpen(true);
++        void loadHelpData();
++        reply(user ? "Select one of your orders below for its latest recorded status." : "Sign in to see your order status.");
++        return;
++      }
++      if (intent.showList) {
++        setListOpen(true);
++        if (!planItems.length) await loadList();
++        reply("Your shopping list is shown below.");
++        return;
++      }
++      if (intent.action === "remove" || intent.action === "update") {
++        const need = intent.needs[0];
++        const matches = need && intent.needs.length === 1 ? planItems.filter((line) => matchesNeed(line.product, need)) : [];
++        if (matches.length !== 1) {
++          reply("Choose a specific item in your list to change its quantity or remove it.");
++          return;
++        }
++        const line = matches[0];
++        const measured = isMeasured(line.product);
++        const quantity = measured && need.size?.basis === (line.product.sellBy === "volume" ? "ml" : "g")
++          ? need.size.amount : measured ? null : need.quantity;
++        const stock = line.variantId ? line.product.variants?.find((variant) => variant.id === line.variantId)?.stock : line.product.stock;
++        if (intent.action === "remove" && quantity === null) {
++          setPlanItems((rows) => rows.filter((row) => row !== line));
++        } else {
++          const next = quantity === null ? -1 : intent.action === "remove" ? line.quantity - quantity : quantity;
++          if (!Number.isSafeInteger(next) || next < 0 || next > (stock ?? 0)
++            || (next > 0 && measured && amountError(line.product, next))) {
++            reply("Tell me a supported quantity for this listing or adjust it directly in the list.");
++            return;
++          }
++          setPlanItems((rows) => next === 0 ? rows.filter((row) => row !== line)
++            : rows.map((row) => row === line ? { ...row, quantity: next, verifiedTotal: undefined } : row));
++        }
++        reply(`Shopping list updated for ${line.product.name}.`);
++        return;
++      }
++      if (intent.compare || intent.action === "add" || intent.needs.length > 0 || intent.cap !== null) {
++        if (!intent.compare && !intent.needs.length && (intent.cap !== null || intent.action === "add")) {
++          reply(lang === "hi" ? "आपको कौन-कौन से सामान और कितनी मात्रा में चाहिए?" : "Which products and quantities do you need?");
++          return;
++        }
++        if (intent.needs.length === 1 && intent.needs[0].aliases.includes("oil")
++          && !intent.needs[0].size && !intent.needs[0].quantity && !intent.compare && !intent.cap) {
++          oilClarification.current = clean;
++          reply(lang === "hi" ? "आपको कौन-सा तेल चाहिए और कितनी मात्रा में?" : "Which kind of oil and how much do you need?");
++          return;
++        }
++        const previous = [...messages].reverse().find((message) => message.from === "user" && message.text !== clean && shoppingIntent(message.text).needs.length);
++        const query = intent.compare && !intent.needs.length && previous ? shoppingIntent(`${clean} ${previous.text}`) : intent;
++        const catalog = mapAssistantProducts(await api.get<AssistantProduct[]>("/catalog/products", false));
++        const offers = catalogOffers(catalog, query);
++        oilClarification.current = null;
++        if (intent.compare) {
++          const comparisons = rankComparableOffers(offers);
++          reply(comparisons.length
++            ? "Lowest listed product price in each matching group is shown first. Delivery is calculated separately at checkout."
++            : "No reliable shop comparison is available for this match. Try a product name, brand and pack size.",
++          undefined, comparisons, comparisons.length ? undefined : offers.slice(0, 8));
++          return;
++        }
++        if ((intent.cap !== null || (budgetCap !== null && !planItems.length) || intent.action === "add" || intent.list) && intent.needs.length) {
++          const candidates = [...new Set(offers.map(({ product }) => product.shopId))].flatMap((shop) => {
++            const lines = intent.needs.map((need) => offers.filter(({ product }) => product.shopId === shop && matchesNeed(product, need))
++              .sort((a, b) => a.price - b.price)[0]);
++            return lines.every(Boolean) && new Set(lines.map((offer) => offer.product.id)).size === lines.length
++              ? [{ lines, subtotal: lines.reduce((sum, offer) => sum + offer.price, 0) }] : [];
++          }).sort((a, b) => a.subtotal - b.subtotal);
++          const selected = candidates[0]?.lines ?? [];
++
++          if (selected.length) {
++            const subtotal = selected.reduce((sum, offer) => sum + offer.price, 0);
++            const cap = intent.cap ?? budgetCap;
++            if (cap === null || subtotal <= cap) {
++              if (intent.action === "add" && selected.length === 1 && offers.length === 1) {
++                const offer = selected[0];
++                addToPlan(offer.product, offer.variantId, offer.quantity);
++                reply(`${offer.product.name} is in your shopping list. Review it before adding it to Cart.`);
++                return;
++              }
++              if (intent.action !== "add" && !planItems.length) {
++                setPlanItems(selected.map(({ product, variantId, quantity }) => ({ product, variantId, quantity })));
++                reply(`Estimated item subtotal ₹${subtotal.toFixed(2)}. Review quantities, shops and listed prices below. Delivery is calculated at checkout.`);
++                return;
++              }
++            } else {
++              reply(`The matching items total ₹${subtotal.toFixed(2)}, above ₹${cap.toFixed(2)}. Review the listed alternatives.`,
++                undefined, undefined, offers.slice(0, 8));
++              return;
++            }
++          }
++        }
++        const suggestions = offers.length ? [] : catalogOffers(catalog, {
++          ...query, needs: query.needs.map((need) => ({ ...need, size: null, quantity: null })),
++        });
++        reply(offers.length ? "Choose from these current catalogue listings. Prices and stock have not been confirmed by the shop."
++          : suggestions.length ? "No available listing matches the requested quantity and pack. These are different catalogue options. Review their units before choosing."
++          : "No matching available listing was found. Try another brand or pack size.",
++        undefined, undefined, (offers.length ? offers : suggestions).slice(0, 8));
++        return;
++      }
+       const history = messages.slice(retry ? -8 : -7).map((item) => ({ role: item.from, content: item.text.slice(0, 1000) }));
+       if (!retry) history.push({ role: "user", content: clean });
+       const data = await api.post<AssistantContext>("/assistant/context", { query: clean, language: lang, limit: 6, history }, false);
+@@ -459,7 +649,7 @@
+           <Feather name="arrow-left" size={20} color={colors.brandForest} />
+         </Pressable>
+         <Image source={chandMascot} style={styles.brandMark} contentFit="contain" testID="chand-header-mascot" />
+-        <Text style={styles.title}>Chand AI</Text>
++        <View style={{ flex: 1 }}><Text style={styles.title}>Chand AI</Text><Text style={styles.feedbackHint}>{sending ? t("chand.loading") : requestError ? copy.error : "Shopping assistant"}</Text></View>
+         <Pressable accessibilityRole="button" accessibilityLabel={copy.more} accessibilityState={{ expanded: moreOpen }}
+           onPress={() => setMoreOpen((open) => !open)} style={styles.back}>
+           <Feather name="more-vertical" size={21} color={colors.brandForest} />
+@@ -493,7 +683,13 @@
+         {!messages.length && !helpOpen && (
+           <View testID="chand-welcome" style={[styles.welcome, !optionsOpen && styles.welcomeCentered]}>
+             <Image source={chandLogo} style={styles.heroMark} contentFit="contain" accessibilityLabel="Chand AI" testID="chand-original-logo" />
+-            <Text style={styles.welcomeText}>{copy.welcome}</Text>
++            <Text style={styles.welcomeText}>{lang === "hi" ? "नमस्ते! मैं CHAND हूँ। आज आपको क्या खरीदना है? मैं आपकी shopping में मदद करूँगा।" : copy.welcome}</Text>
++            <View style={styles.supportActions}>
++              {(lang === "hi" ? ["मेरा सामान खोजो", "₹500 में shopping list बनाओ", "सबसे सस्ता सामान कहाँ मिलेगा?", "मेरी shopping list बनाओ", "किसी सामान की कीमत पता करो"] : ["Find a product", "Make a ₹500 shopping list", "Compare shop prices", "Make my shopping list", "Check an item price"]).map((prompt) =>
++                <Pressable key={prompt} style={styles.suggestion} onPress={() => { setDraft(prompt + " "); messageInputRef.current?.focus(); }}>
++                  <Text style={styles.suggestionText}>{prompt}</Text>
++                </Pressable>)}
++            </View>
+           </View>
+         )}
+         {messages.map((message) => (
+@@ -503,10 +699,33 @@
+               <View style={[styles.bubble, message.from === "user" ? styles.userBubble : styles.assistantBubble]}>
+                 <Text style={[styles.messageText, message.from === "user" && styles.userMessageText]}>{message.text}</Text>
+               </View>
++              {message.comparisons?.map((group) => <View key={group[0].group} style={styles.planPanel} testID="chand-comparison">
++                <Text style={styles.feedbackTitle}>{group[0].product.name} · {group[0].product.brand}</Text>
++                {group.map((offer) => <View key={`${offer.product.id}:${offer.variantId ?? ""}`} style={styles.recommendationItem}>
++                  {offer.product.image ? <Image source={offer.product.image} contentFit="contain" style={styles.brandMark} /> : null}
++                  <Text style={styles.planName}>{offer.product.shopName} · ₹{offer.price.toFixed(2)}{offer.price === group[0].price ? " · Lowest listed price" : ""}</Text>
++                  <Text style={styles.feedbackHint}>{isMeasured(offer.product) ? formatAmount(offer.product, offer.quantity) : `${offer.quantity} × ${offer.pack}`} · Available in catalogue · Listed price not shop-verified</Text>
++                  <Pressable style={styles.planAddButton} onPress={() => addToPlan(offer.product, offer.variantId, offer.quantity)}>
++                    <Text style={styles.planAddText}>Choose this shop</Text>
++                  </Pressable>
++                </View>)}
++              </View>)}
++              {message.offers?.map((offer) => <View key={`${offer.product.id}:${offer.variantId ?? ""}`} style={styles.planPanel}>
++                {offer.product.image ? <Image source={offer.product.image} contentFit="contain" style={styles.brandMark} /> : null}
++                <Text style={styles.planName}>{offer.product.name} · {offer.product.brand || "Brand not listed"}</Text>
++                <Text style={styles.feedbackHint}>{offer.product.shopName} · {isMeasured(offer.product) ? formatAmount(offer.product, offer.quantity) : `${offer.quantity} × ${offer.pack}`} · ₹{offer.price.toFixed(2)} · Listed price not shop-verified</Text>
++                <Pressable style={styles.planAddButton} onPress={() => addToPlan(offer.product, offer.variantId, offer.quantity)}>
++                  <Text style={styles.planAddText}>Add this quantity to list</Text>
++                </Pressable>
++              </View>)}
+               {message.products?.length ? <View style={styles.recommendations} testID="chand-product-recommendations">
+                 <Text style={styles.recommendationHeading}>LIVE COME-IN PRODUCTS</Text>
+                 {message.products.map((product) => <View key={product.id} style={styles.recommendationItem}>
+-                  <ProductCard product={product} />
++                  <View style={styles.recommendationItem}>
++                    {product.image ? <Image source={product.image} contentFit="contain" style={styles.brandMark} /> : null}
++                    <Text style={styles.planName}>{product.name} · {product.brand || "Brand not listed"}</Text>
++                    <Text style={styles.feedbackHint}>{product.shopName || "Shop not listed"} · {product.unit}{!product.variants?.length && product.price > 0 ? ` · ₹${product.price}` : ""} · Listed price not shop-verified</Text>
++                  </View>
+                   {!product.variants?.length && <Pressable testID={`chand-plan-add-${product.id}`} onPress={() => addToPlan(product)} style={styles.planAddButton}><Text style={styles.planAddText}>{isMeasured(product) ? "Add measured item" : "Add to budget list"}</Text></Pressable>}
+                   {product.variants?.map((variant) => <Pressable key={variant.id} testID={`chand-plan-add-${product.id}-${variant.id}`} onPress={() => addToPlan(product, variant.id)} style={styles.planAddButton}><Text style={styles.planAddText}>Add {variant.unit} · ₹{variant.price}</Text></Pressable>)}
+                   <Text style={styles.recommendationMeta}>
+@@ -539,6 +758,10 @@
+               <Pressable accessibilityLabel={`Decrease ${line.product.name}`} onPress={() => setPlanItems((rows) => rows.map((row) => row.product.id === line.product.id && row.variantId === line.variantId ? { ...row, quantity: Math.max(min, row.quantity - step), verifiedTotal: undefined } : row))} style={styles.planQty}><Feather name="minus" size={14} color={colors.brandForest} /></Pressable>
+               <Text style={styles.planQtyText}>{measured ? formatAmount(line.product, line.quantity) : line.quantity}</Text>
+               <Pressable accessibilityLabel={`Increase ${line.product.name}`} onPress={() => setPlanItems((rows) => rows.map((row) => row.product.id === line.product.id && row.variantId === line.variantId ? { ...row, quantity: Math.min(row.quantity + step, max), verifiedTotal: undefined } : row))} style={styles.planQty}><Feather name="plus" size={14} color={colors.brandForest} /></Pressable>
++              {user && line.product.shopId && <Pressable accessibilityLabel={`Request shop verification for ${line.product.name}`}
++                onPress={() => { setAssistTarget(line); setAssistNotice(""); }} style={styles.planQty}>
++                <Feather name="check-circle" size={15} color={colors.brandForest} />
++              </Pressable>}
+               <Pressable accessibilityLabel={`Remove ${line.product.name}`} onPress={() => setPlanItems((rows) => rows.filter((row) => !(row.product.id === line.product.id && row.variantId === line.variantId)))}><Feather name="trash-2" size={15} color={colors.muted} /></Pressable>
+             </View>;
+           })}
+@@ -546,6 +769,31 @@
+           {planNotice ? <Text style={styles.feedbackHint}>{planNotice}</Text> : null}
+           <Pressable testID="chand-plan-transfer-cart" disabled={planRefreshing || (budgetCap !== null && planTotal > budgetCap)} onPress={() => void transferPlanToCart()} style={[styles.feedbackSubmit, (planRefreshing || (budgetCap !== null && planTotal > budgetCap)) && styles.sendDisabled]}><Text style={styles.feedbackSubmitText}>{planRefreshing ? "Refreshing & verifying…" : "Verify & add list to Cart"}</Text></Pressable>
+           <Text style={styles.feedbackHint}>Measured quantities use the existing Task 5 base-unit rules. Before transfer, current catalog availability and measured server quotes are checked; checkout remains authoritative for final price and stock.</Text>
++        </View>}
++        {user && (planItems.length > 0 || assistTarget || assistList || moreOpen) && <View style={styles.planPanel} testID="chand-assist">
++          <Text style={styles.feedbackTitle}>Shop stock and price verification</Text>
++          <Text style={styles.feedbackHint}>Listed catalogue prices are estimates until confirmed by the shop.</Text>
++          {assistTarget && <>
++            <Text style={styles.feedbackHint}>Ask COME-IN Assist to verify {assistTarget.product.name} with {assistTarget.product.shopName}?</Text>
++            <View style={styles.supportActions}>
++              <Pressable disabled={assistBusy} style={styles.feedbackSubmit} onPress={() => void requestShopVerification()}>
++                <Text style={styles.feedbackSubmitText}>Confirm verification request</Text>
++              </Pressable>
++              <Pressable disabled={assistBusy} style={styles.supportSecondary} onPress={() => setAssistTarget(null)}>
++                <Text style={styles.supportSecondaryText}>Cancel</Text>
++              </Pressable>
++            </View>
++          </>}
++          <Pressable style={styles.supportSecondary} onPress={() => void refreshAssist()}>
++            <Text style={styles.supportSecondaryText}>Refresh my verification requests</Text>
++          </Pressable>
++          {assistNotice ? <Text style={styles.feedbackHint}>{assistNotice}</Text> : null}
++          {assistList?.owner === user.id && assistList.rows.map((row) => <Text key={row.id} style={styles.feedbackHint}>
++            {row.ref} · {row.reason} · Assist status: {row.status.replaceAll("_", " ")}
++            {row.shop_verification
++              ? ` · Shop check: ${row.shop_verification.state.replaceAll("_", " ")} · Listed ₹${(row.shop_verification.listed_subtotal_paise / 100).toFixed(2)}${row.shop_verification.confirmed_subtotal_paise == null ? "" : ` · Confirmed ₹${(row.shop_verification.confirmed_subtotal_paise / 100).toFixed(2)}`} · COME-IN Assist · ${new Date(row.shop_verification.recorded_at).toLocaleString()}`
++              : " · No shop confirmation recorded"}
++          </Text>)}
+         </View>}
+         {messages.length > 0 && <Text style={styles.disclaimer}>{t("chand.disclaimer")}</Text>}
+         {messages.length > 0 && <View style={styles.feedbackPanel} testID="chand-feedback-panel">
+--- /dev/null
++++ b/frontend/src/lib/chand-shopping.ts
+@@ -0,0 +1,108 @@
++import type { Product, ProductVariant } from "@/src/data/catalog";
++import { amountError, isMeasured, lineAmount } from "@/src/lib/measure";
++
++const pantry = {
++  sugar: ["sugar", "cheeni", "chini", "चीनी", "शक्कर"],
++  salt: ["salt", "namak", "नमक"],
++  flour: ["flour", "atta", "aata", "आटा"],
++  rice: ["rice", "chawal", "चावल"],
++  oil: ["oil", "tel", "तेल"],
++  lentils: ["lentils", "dal", "daal", "दाल"],
++} as const;
++
++export const normalizeShopping = (value: string) =>
++  value.normalize("NFKC").toLowerCase().replace(/[०-९]/g, (digit) => String(digit.charCodeAt(0) - 0x966))
++    .replace(/[^\p{L}\p{M}\p{N}.]+/gu, " ").trim().replace(/\s+/g, " ");
++
++const contains = (text: string, term: string) => ` ${text} `.includes(` ${term} `);
++const dimension = /(?:^| )(\d+(?:\.\d+)?)\s*(kilograms?|kg|किलो(?:ग्राम)?|grams?|gm|g|ग्राम|lit(?:er|re)s?|litres?|l|लीटर|ml|मिलीलीटर)(?= |$)/u;
++
++function sizeOf(text: string) {
++  const words = { one: "1", two: "2", three: "3", ek: "1", do: "2", teen: "3", एक: "1", दो: "2", तीन: "3" };
++  const normalized = normalizeShopping(text).split(" ").map((word) => words[word as keyof typeof words] ?? word).join(" ");
++  const parsed = normalized.match(dimension);
++  if (!parsed) return null;
++  const value = Number(parsed[1]);
++  const unit = parsed[2];
++  const volume = /^(l|liter|litre|ml|लीटर|मिलीलीटर)/u.test(unit);
++  const large = /^(k|किलो|l(?!m)|लीटर)/u.test(unit);
++  const amount = value * (large ? 1000 : 1);
++  return Number.isSafeInteger(amount) && amount > 0 ? { amount, basis: volume ? "ml" : "g" } : null;
++}
++
++export function shoppingIntent(raw: string) {
++  const text = normalizeShopping(raw);
++  const budgetText = raw.replace(/[०-९]/g, (digit) => String(digit.charCodeAt(0) - 0x966));
++  const budget = budgetText.match(/(?:₹\s*|\brs\.?\s*|budget\s*(?:of|is)?\s*)([\d,]+(?:\.\d{1,2})?)/iu);
++  const cap = budget ? Number(budget[1].replaceAll(",", "")) : null;
++  const compare = /\b(?:compare|cheapest|lowest|sasta|sasti|saste)\b|सबसे सस्त|कम कीमत|तुलना/u.test(text);
++  const list = /\b(?:shopping list|saved list|my list|meri list)\b|शॉपिंग लिस्ट|मेरी लिस्ट/u.test(text);
++  const action = /\b(remove|delete|hatao)\b|हटाओ|हटा दो/u.test(text) ? "remove"
++    : /\b(change|update|set|badlo)\b|बदलो|बदल दो/u.test(text) ? "update"
++    : /\b(add|jodo)\b|जोड़ो|जोड़ो|जोड़ दो/u.test(text) ? "add" : null;
++  const showList = list && /\b(show|open|last|previous|dikhao|dikhaiye|saved)\b|दिखाओ|दिखाएँ|पिछली/u.test(text);
++  const needs = text.split(/\s+(?:and|aur|और|तथा)\s+/u).flatMap((segment) => {
++    const term = Object.values(pantry).find((aliases) => aliases.some((alias) => contains(segment, alias)));
++    if (!term) return [];
++    const numeric = segment.match(/(?:^| )(\d+)\s*(?:packs?|packets?|पैकेट)(?= |$)/u);
++    const word = segment.match(/(?:^| )(one|two|three|ek|do|teen|एक|दो|तीन)\s*(?:packs?|packets?|पैकेट)(?= |$)/u);
++    const words = { one: 1, two: 2, three: 3, ek: 1, do: 2, teen: 3, एक: 1, दो: 2, तीन: 3 };
++    return [{ aliases: [...term], size: sizeOf(segment), quantity: numeric ? Number(numeric[1]) : word ? words[word[1] as keyof typeof words] : null }];
++  });
++  return { text, cap, compare, list, action, showList, needs };
++}
++
++export function matchesNeed(product: Product, need: ReturnType<typeof shoppingIntent>["needs"][number]) {
++  return need.aliases.some((term) => contains(normalizeShopping(product.name), term)
++    || contains(normalizeShopping(product.categoryId), term));
++}
++
++export type ShoppingOffer = { product: Product; variantId?: string; quantity: number; price: number; pack: string; group: string };
++
++export function catalogOffers(products: (Product & { variants?: (ProductVariant & { name?: string })[] })[], query: ReturnType<typeof shoppingIntent>) {
++  const result: ShoppingOffer[] = [];
++  for (const product of products) {
++    if (!product.shopId || !product.shopName || product.source !== "live") continue;
++    const need = query.needs.find((candidate) => matchesNeed(product, candidate));
++    if (query.needs.length && !need) continue;
++    if (!need && !contains(query.text, normalizeShopping(product.name))) continue;
++    const choices = product.variants?.length ? product.variants : [undefined];
++    for (const variant of choices) {
++      const price = variant?.price ?? product.price;
++      const stock = variant ? variant.stock : product.stock;
++      if (variant?.available === false || typeof stock !== "number" || !Number.isFinite(stock) || stock <= 0 || !Number.isFinite(price) || price <= 0) continue;
++      const pack = variant?.unit || product.unit;
++      const measured = isMeasured(product);
++      const size = !measured ? sizeOf(pack) ?? (variant ? null : sizeOf(product.name)) : null;
++      const requested = need?.size;
++      const quantity = measured ? requested?.amount ?? product.measure!.min_qty : need?.quantity ?? 1;
++      if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > stock) continue;
++      if (measured ? (Boolean(requested && requested.basis !== (product.sellBy === "volume" ? "ml" : "g")) || amountError(product, quantity))
++        : requested && (!size || size.amount !== requested.amount || size.basis !== requested.basis)) continue;
++      const brand = normalizeShopping(product.brand);
++      const variantName = variant?.name ? normalizeShopping(variant.name) : "";
++      // Without explicit pack and brand data, offers stay visible but cannot establish a cheapest match.
++      const key = brand && (size || measured) && (!variant || variantName)
++        ? JSON.stringify([normalizeShopping(product.name), brand, size ?? product.sellBy, variantName, quantity])
++        : "";
++      result.push({ product, variantId: variant?.id, quantity, pack, group: key,
++        price: measured ? lineAmount(product, quantity) : Math.round(price * quantity * 100) / 100 });
++    }
++  }
++  const preferred = result.filter(({ product }) => product.brand && contains(query.text, normalizeShopping(product.brand)));
++  return query.needs.length <= 1 && preferred.length ? preferred : result;
++}
++
++export function rankComparableOffers(offers: ShoppingOffer[]) {
++  const groups = new Map<string, ShoppingOffer[]>();
++  for (const offer of offers) {
++    if (!offer.group) continue;
++    const group = groups.get(offer.group) ?? [];
++    const existing = group.findIndex((entry) => entry.product.shopId === offer.product.shopId);
++    if (existing < 0) group.push(offer);
++    else if (offer.price < group[existing].price) group[existing] = offer;
++    groups.set(offer.group, group);
++  }
++  return [...groups.values()].filter((group) => group.length >= 2).map((group) =>
++    group.sort((a, b) => a.price - b.price || a.product.shopName!.localeCompare(b.product.shopName!)));
++}
+--- /dev/null
++++ b/frontend/scripts/test-chand-shopping.cjs
+@@ -0,0 +1,54 @@
++const assert = require("node:assert/strict");
++const fs = require("node:fs");
++const path = require("node:path");
++const Module = require("node:module");
++const ts = require("typescript");
++
++function load(relative, aliases = {}) {
++  const filename = path.join(__dirname, "..", relative);
++  const source = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
++    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
++  }).outputText;
++  const compiled = new Module(filename, module);
++  const fallback = compiled.require.bind(compiled);
++  compiled.require = (name) => aliases[name] ?? fallback(name);
++  compiled._compile(source, filename);
++  return compiled.exports;
++}
++
++const translations = load("src/i18n/translations.ts");
++const measure = load("src/lib/measure.ts", { "@/src/i18n/translations": translations });
++const { catalogOffers, rankComparableOffers, shoppingIntent } = load("src/lib/chand-shopping.ts", { "@/src/lib/measure": measure });
++
++const row = (id, price, extras = {}) => ({
++  id, price, shopId: id, shopName: id, name: "Sugar", brand: "Same brand", unit: "1 kg",
++  categoryId: "grocery", stock: 5, source: "live", ...extras,
++});
++const query = shoppingIntent("सबसे सस्ता एक किलो चीनी किस दुकान में है?");
++assert.equal(query.needs[0].size.amount, 1000);
++assert.equal(shoppingIntent("₹ 1,000 में आटा और नमक").cap, 1000);
++assert.equal(shoppingIntent("do packet namak aur ek packet tel").needs[0].quantity, 2);
++assert.equal(shoppingIntent("मेरी पिछली shopping list दिखाओ").showList, true);
++
++const result = catalogOffers([
++  row("Far Shop", 20, { deliveryFee: 100 }),
++  row("Near Shop", 22, { deliveryFee: 0 }),
++  row("Tie Shop", 20),
++  row("Different Brand", 1, { brand: "Other" }),
++  row("Smaller Pack", 1, { unit: "500 g" }),
++  row("Out of stock", 1, { stock: 0 }),
++  row("No price", undefined),
++  row("Missing stock", 1, { stock: undefined }),
++  row("No shop", 1, { shopId: undefined }),
++  row("Demo", 1, { source: "demo" }),
++], query);
++const [group] = rankComparableOffers(result);
++assert.deepEqual(group.map((offer) => [offer.product.shopId, offer.price]), [["Far Shop", 20], ["Tie Shop", 20], ["Near Shop", 22]]);
++assert.equal(group[2].product.id, "Near Shop");
++assert.ok(result.some((offer) => offer.product.shopId === "Different Brand"));
++assert.deepEqual(rankComparableOffers(catalogOffers([row("Unknown", 10, { unit: "pack" }), row("Other", 20)], shoppingIntent("compare sugar"))), []);
++assert.deepEqual(rankComparableOffers(catalogOffers([
++  row("Variant 1", 10, { variants: [{ id: "1", name: "Fine", unit: "1 kg", price: 10, stock: 2 }] }),
++  row("Variant 2", 8, { variants: [{ id: "2", name: "Coarse", unit: "1 kg", price: 8, stock: 2 }] }),
++], query)), []);
++console.log("PASS deterministic shopping intent, quantity, stock, SKU grouping, price ties and delivery-independent ranking");
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -686,6 +686,13 @@
+     customer_phone: str = Field(default="", max_length=20)
+ 
+ 
++class AssistShoppingItem(BaseModel):
++    product_id: str = Field(pattern=r"^[0-9a-fA-F]{24}$")
++    variant_id: Optional[str] = Field(default=None, max_length=120)
++    quantity: int = Field(strict=True, gt=0, le=1_000_000)
++    listed_subtotal_paise: int = Field(strict=True, gt=0, le=100_000_000_000)
++
++
+ class AgentAssistIn(BaseModel):
+     shop_id: Optional[str] = None
+     reason: str = Field(min_length=1, max_length=600)
+@@ -693,6 +700,7 @@
+     instructions: str = Field(default="", max_length=600)
+     customer_name: str = Field(default="", max_length=120)
+     customer_phone: str = Field(default="", max_length=20)
++    shopping_item: Optional[AssistShoppingItem] = None
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -7523,8 +7531,23 @@
+ @api.post("/requests/assist")
+ async def submit_agent_assist(body: AgentAssistIn, request: Request):
+     user = await get_current_user_optional(request)
++    if body.shopping_item:
++        if not user:
++            raise HTTPException(401, "Sign in to request shop verification")
++        item = body.shopping_item
++        lines, shop_id = await _resolve_grocery_lines([
++            QuoteLineIn(product_id=item.product_id, variant_id=item.variant_id, qty=item.quantity),
++        ], check_stock=False)
++        if shop_id != body.shop_id:
++            raise HTTPException(404, "Shop listing not found")
++        try:
++            listed = amount_to_paise(_line_amount(lines[0]))
++        except ValueError:
++            raise HTTPException(409, "Catalogue price unavailable") from None
++        if listed != item.listed_subtotal_paise:
++            raise HTTPException(409, "Catalogue price changed. Refresh the list before requesting verification")
+     short_ref = f"AG-{secrets.token_hex(3).upper()}"
+-    doc = body.model_dump()
++    doc = body.model_dump(exclude_none=True) if body.shopping_item else body.model_dump(exclude={"shopping_item"})
+     doc.update(
+         {
+             "ref": short_ref,
+@@ -7538,6 +7561,14 @@
+     res = await db.agent_assist.insert_one(doc)
+     doc["_id"] = res.inserted_id
+     return doc_out(doc)
++
++
++@api.get("/requests/assist/mine")
++async def my_agent_assist(user: dict = Depends(get_current_user)):
++    cursor = db.agent_assist.find({"customer_id": user["id"]}, {
++        "ref": 1, "reason": 1, "shop_id": 1, "status": 1, "updated_at": 1, "shop_verification": 1,
++    }).sort("created_at", -1).limit(50)
++    return [doc_out(row) async for row in cursor]
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -8484,6 +8515,41 @@
+     )
+     fresh = await db.agent_assist.find_one({"_id": oid})
+     return doc_out(fresh)
++
++
++class ShopVerificationIn(BaseModel):
++    outcome: Literal["available", "unavailable", "verification_failed"]
++    confirmed_subtotal_paise: Optional[int] = Field(default=None, strict=True, gt=0, le=100_000_000_000)
++    evidence_reference: str = Field(min_length=5, max_length=160)
++
++    @model_validator(mode="after")
++    def validate_evidence(self):
++        if not self.evidence_reference.strip() or (self.outcome == "available") != (self.confirmed_subtotal_paise is not None):
++            raise ValueError("Provide a reference and a confirmed subtotal only for an available item")
++        return self
++
++
++@api.patch("/admin/requests/assist/{req_id}/shop-verification")
++async def record_assist_shop_verification(req_id: str, body: ShopVerificationIn, user: dict = Depends(require_role("admin"))):
++    if not ObjectId.is_valid(req_id):
++        raise HTTPException(404, "Verification request not found")
++    query = {"_id": ObjectId(req_id), "shopping_item": {"$type": "object"}, "status": {"$ne": "cancelled"}}
++    request = await db.agent_assist.find_one(query)
++    if not request:
++        raise HTTPException(404, "Verification request not found")
++    listed = request["shopping_item"]["listed_subtotal_paise"]
++    outcome = body.outcome
++    if outcome == "available":
++        outcome = "verified" if body.confirmed_subtotal_paise == listed else "price_changed"
++    now = now_utc()
++    public_evidence = {"state": outcome, "confirmed_subtotal_paise": body.confirmed_subtotal_paise,
++                       "listed_subtotal_paise": listed, "source": "come_in_assist", "recorded_at": now}
++    result = await db.agent_assist.update_one(query, {"$set": {"shop_verification": public_evidence, "updated_at": now},
++        "$push": {"shop_verification_history": {**public_evidence, "evidence_reference": body.evidence_reference,
++                                                "recorded_by": user["id"]}}})
++    if not result.matched_count:
++        raise HTTPException(409, "Verification request changed")
++    return public_evidence
+ 
+ 
+ # ---------------------------------------------------------------------------
+--- a/backend/tests/test_chand_feedback_contract.py
++++ b/backend/tests/test_chand_feedback_contract.py
+@@ -59,7 +59,7 @@
+     assert 'planTotal' in CHAND
+     assert 'planTotal > budgetCap' in CHAND
+     assert 'addProduct(line.product, line.variantId)' in CHAND
+-    assert 'setAmount(line.product, line.quantity)' in CHAND
++    assert 'setAmount(line.product, getQty(line.product.id) + line.quantity)' in CHAND
+     assert '"/catalog/products"' in CHAND
+     assert '"/grocery/measured-price"' in CHAND
+     assert 'testID="chand-plan-transfer-cart"' in CHAND
+--- a/backend/tests/test_chand_shopping_integration_contract.py
++++ b/backend/tests/test_chand_shopping_integration_contract.py
+@@ -7,14 +7,15 @@
+ SERVER = (ROOT / "backend" / "server.py").read_text(encoding="utf-8")
+ 
+ 
+-def test_chand_uses_real_catalog_product_metadata_and_existing_product_cards():
++def test_chand_uses_real_catalog_product_metadata_and_chand_selection_cards():
+     assert '"image_url": row.get("image_url")' in SERVER
+     assert '"sell_by": row.get("sell_by", "pack")' in SERVER
+     assert '"measure": row.get("measure")' in SERVER
+     assert '"shop_delivery_available": bool(shop.get("delivery_available", False))' in SERVER
+     assert '"shop_pickup_available": bool(shop.get("pickup_available", True))' in SERVER
+     assert '"id": str(v.get("id", v.get("_id", "")))' in SERVER
+-    assert 'from "@/src/components/ProductCard"' in CHAND
++    assert "Add this quantity to list" in CHAND
++    assert "<ProductCard" not in CHAND
+     assert 'testID="chand-product-recommendations"' in CHAND
+     assert 'source: "live"' in CHAND
+ 
