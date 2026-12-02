@@ -1,0 +1,658 @@
+--- /dev/null
++++ b/backend/chand_family.py
+@@ -0,0 +1,304 @@
++"""Private, single-family membership and opt-in aggregate Grocery reports."""
++import hashlib
++import os
++import secrets
++from datetime import timedelta
++from uuid import uuid4
++
++from fastapi import APIRouter, Depends, HTTPException
++from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, StringConstraints
++from pymongo.errors import DuplicateKeyError
++from typing import Annotated
++
++
++class StrictInput(BaseModel):
++    model_config = ConfigDict(extra="forbid", strict=True)
++
++
++class FamilyName(StrictInput):
++    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
++
++
++class Invitation(StrictInput):
++    email: EmailStr
++
++
++class InvitationCode(StrictInput):
++    code: SecretStr = Field(min_length=30, max_length=100)
++
++
++class Join(InvitationCode):
++    share_totals: bool
++    sharing_terms_version: int = Field(ge=1, le=1)
++
++
++class Preferences(StrictInput):
++    share_totals: bool
++    use_shared_list: bool
++
++
++class SharedSettings(StrictInput):
++    shared_list_enabled: bool
++
++
++class FamilyBudget(StrictInput):
++    amount_paise: int = Field(gt=0, le=100_000_000)
++
++
++class EditItem(StrictInput):
++    revision: int = Field(ge=1)
++    label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
++    quantity: int = Field(ge=1, le=1000)
++
++
++def digest(text):
++    return hashlib.sha256(text.encode()).hexdigest()
++
++
++def bound_email(code_digest, email):
++    return digest(f"{code_digest}:{email.strip().casefold()}")
++
++
++def family_router(database, active_customer, current_user, now, utc, grocery_summary, month_bounds, rate_limit):
++    router = APIRouter(prefix="/family")
++    terms = "Share only your monthly supported Grocery totals and purchase counts from consent onward. Chats, profile, individual orders and payment details stay private."
++
++    def families():
++        return database().chand_premium_families
++
++    async def find_member(user, *, required=True, admin=False):
++        family = await families().find_one({"members.user_id": user["id"], "status": "active"})
++        if not family:
++            if required:
++                raise HTTPException(404, "No active family")
++            return None, None
++        member = next(row for row in family["members"] if row["user_id"] == user["id"])
++        if admin and member["role"] != "admin":
++            raise HTTPException(403, "Family admin required")
++        return family, member
++
++    def new_member(user, role, sharing=False):
++        timestamp = now()
++        return {"id": uuid4().hex, "user_id": user["id"], "role": role, "joined_at": timestamp,
++                "sharing_since": timestamp if sharing else None, "use_shared_list": True}
++
++    def audit(actor, action, subject=None):
++        return {"actor": actor["id"], "action": action, "subject": subject, "at": now()}
++
++    def overview(family, member):
++        can_list = family["shared_list_enabled"] and member["use_shared_list"]
++        return {"name": family["name"], "status": family["status"], "created_at": family["created_at"],
++                "member_limit": family["member_limit"], "revision": family["revision"], "me": member["id"],
++                "is_admin": member["role"] == "admin", "use_shared_list": member["use_shared_list"],
++                "sharing_since": member["sharing_since"], "sharing_terms": terms,
++                "members": [{key: row[key] for key in ("id", "role", "joined_at")} for row in family["members"]],
++                "shared_list_enabled": family["shared_list_enabled"],
++                "items": family["items"] if can_list else None,
++                "invitations": [{key: row[key] for key in ("id", "expires_at")} for row in family["invitations"]
++                                if row["state"] == "pending" and utc(row["expires_at"]) > now()]
++                    if member["role"] == "admin" else []}
++
++    async def update(family, actor, fields, action, subject=None, *, extra_filter=None):
++        try:
++            result = await families().update_one(
++                {"_id": family["_id"], "revision": family["revision"], "status": "active", **(extra_filter or {})},
++                {"$set": fields, "$inc": {"revision": 1}, "$push": {"audit": {"$each": [audit(actor, action, subject)], "$slice": -1000}}})
++        except DuplicateKeyError:
++            raise HTTPException(409, "This account already belongs to a family") from None
++        if not result.modified_count:
++            raise HTTPException(409, "Family changed. Refresh and retry.")
++
++    @router.get("")
++    async def get_family(user=Depends(active_customer)):
++        family, member = await find_member(user, required=False)
++        return overview(family, member) if family else None
++
++    @router.post("", status_code=201)
++    async def create_family(body: FamilyName, user=Depends(active_customer)):
++        limit = int(os.getenv("CHAND_FAMILY_MEMBER_LIMIT", "6"))
++        if not 2 <= limit <= 12:
++            raise HTTPException(503, "Family member limit is invalid")
++        member = new_member(user, "admin")
++        family = {"_id": uuid4().hex, "status": "active", "created_at": now(), "name": body.name,
++                  "members": [member], "member_limit": limit, "invitations": [], "items": [],
++                  "shared_list_enabled": True, "budgets": {}, "revision": 1, "audit": [audit(member, "created")]}
++        try:
++            await families().insert_one(family)
++        except DuplicateKeyError:
++            raise HTTPException(409, "This account already belongs to a family") from None
++        return overview(family, member)
++
++    @router.post("/invitations", status_code=201)
++    async def invite(body: Invitation, user=Depends(active_customer)):
++        family, member = await find_member(user, admin=True)
++        await rate_limit(user, "family_invite", 10)
++        if len(family["members"]) >= family["member_limit"]:
++            raise HTTPException(409, "Family is full")
++        active = [row for row in family["invitations"] if row["state"] == "pending" and utc(row["expires_at"]) > now()]
++        if any(row["target"] == bound_email(row["digest"], body.email) for row in active):
++            raise HTTPException(409, "This address already has an active invitation")
++        if len(active) >= family["member_limit"] - len(family["members"]):
++            raise HTTPException(409, "Revoke an outstanding invitation before creating another")
++        # Resolve at issuance. A later registration at the same address cannot claim this code.
++        target = await database().users.find_one({"email": body.email.strip().lower(), "role": "customer"}, {"_id": 1})
++        code = secrets.token_urlsafe(32)
++        hashed = digest(code)
++        expiry = now() + timedelta(hours=24)
++        invitation = {"id": uuid4().hex, "digest": hashed, "target": bound_email(hashed, body.email),
++                      "expires_at": expiry, "state": "pending", "target_user_id": str(target["_id"]) if target else None}
++        await update(family, member, {"invitations": [*active, invitation]}, "invited", invitation["id"])
++        return {"id": invitation["id"], "code": code, "expires_at": expiry}
++
++    async def lookup(code, user):
++        hashed = digest(code.get_secret_value())
++        family = await families().find_one({"status": "active", "invitations.digest": hashed})
++        invite = next((row for row in family["invitations"] if row["digest"] == hashed), None) if family else None
++        if (not invite or invite["state"] != "pending" or utc(invite["expires_at"]) <= now()
++                or invite.get("target_user_id") != user["id"]
++                or not secrets.compare_digest(invite["target"], bound_email(hashed, user.get("email", "")))):
++            raise HTTPException(404, "Invitation is invalid or no longer available")
++        return family, invite
++
++    @router.post("/invitation-preview")
++    async def preview(body: InvitationCode, user=Depends(active_customer)):
++        await rate_limit(user, "family_invite_lookup", 15)
++        family, invite = await lookup(body.code, user)
++        return {"name": family["name"], "expires_at": invite["expires_at"],
++                "sharing_terms": terms, "sharing_terms_version": 1}
++
++    @router.post("/join")
++    async def join(body: Join, user=Depends(active_customer)):
++        await rate_limit(user, "family_invite_lookup", 15)
++        family, invite = await lookup(body.code, user)
++        if len(family["members"]) >= family["member_limit"]:
++            raise HTTPException(409, "Family is full")
++        if any(row["user_id"] == user["id"] for row in family["members"]):
++            raise HTTPException(409, "Already a family member")
++        member = new_member(user, "member", body.share_totals)
++        await update(family, member, {"members": [*family["members"], member],
++            "invitations": [row for row in family["invitations"] if row != invite]}, "joined", invite["id"],
++            extra_filter={"invitations": {"$elemMatch": {"id": invite["id"], "expires_at": {"$gt": now()}}}})
++        return {"joined": True}
++
++    @router.post("/reject")
++    async def reject(body: InvitationCode, user=Depends(active_customer)):
++        await rate_limit(user, "family_invite_lookup", 15)
++        family, invite = await lookup(body.code, user)
++        # No public member id exists for someone who has not joined.
++        await update(family, {"id": invite["id"]}, {"invitations": [row for row in family["invitations"] if row != invite]},
++                     "invitation_rejected", invite["id"])
++        return {"rejected": True}
++
++    @router.delete("/invitations/{invitation_id}")
++    async def revoke(invitation_id: str, user=Depends(active_customer)):
++        family, member = await find_member(user, admin=True)
++        remaining = [row for row in family["invitations"] if row["id"] != invitation_id]
++        if len(remaining) == len(family["invitations"]):
++            raise HTTPException(404, "Invitation not found")
++        await update(family, member, {"invitations": remaining}, "invitation_revoked", invitation_id)
++        return {"revoked": True}
++
++    @router.put("/preferences")
++    async def preferences(body: Preferences, user=Depends(active_customer)):
++        family, member = await find_member(user)
++        updated = {**member, "sharing_since": (member["sharing_since"] or now()) if body.share_totals else None,
++                   "use_shared_list": body.use_shared_list}
++        await update(family, member, {"members": [updated if row == member else row for row in family["members"]]},
++                     "preferences_changed", member["id"])
++        return {"saved": True}
++
++    @router.post("/withdraw-sharing")
++    async def withdraw(user=Depends(current_user)):
++        family, member = await find_member(user)
++        await update(family, member, {"members": [{**row, "sharing_since": None} if row == member else row
++                                                 for row in family["members"]]}, "consent_withdrawn", member["id"])
++        return {"withdrawn": True}
++
++    @router.delete("/membership")
++    async def leave(user=Depends(current_user)):
++        family, member = await find_member(user)
++        others = [row for row in family["members"] if row != member]
++        if member["role"] == "admin" and others:
++            raise HTTPException(409, "Remove remaining members before closing this family")
++        fields = {"members": others} if others else {"members": [], "status": "closed", "invitations": [], "items": [], "budgets": {}}
++        await update(family, member, fields, "left", member["id"])
++        return {"left": True}
++
++    @router.delete("/members/{member_id}")
++    async def remove(member_id: str, user=Depends(active_customer)):
++        family, actor = await find_member(user, admin=True)
++        member = next((row for row in family["members"] if row["id"] == member_id and row["role"] == "member"), None)
++        if not member:
++            raise HTTPException(404, "Removable member not found")
++        await update(family, actor, {"members": [row for row in family["members"] if row != member]}, "removed", member_id)
++        return {"removed": True}
++
++    @router.put("/settings")
++    async def settings(body: SharedSettings, user=Depends(active_customer)):
++        family, member = await find_member(user, admin=True)
++        await update(family, member, body.model_dump(), "settings_changed")
++        return {"saved": True}
++
++    @router.put("/budgets/{month}")
++    async def budget(month: str, body: FamilyBudget, user=Depends(active_customer)):
++        month_bounds(month)
++        family, member = await find_member(user, admin=True)
++        await update(family, member, {f"budgets.{month}": body.amount_paise}, "budget_changed", month)
++        return {"saved": True}
++
++    @router.get("/reports/{month}")
++    async def report(month: str, user=Depends(active_customer)):
++        month_bounds(month)
++        family, member = await find_member(user)
++        await rate_limit(user, "family_report", 12)
++        reports = []
++        for row in family["members"]:
++            if row["sharing_since"]:
++                summary = await grocery_summary(row["user_id"], month, row["sharing_since"])
++                reports.append({"member": row["id"], **summary})
++        if not await families().find_one({"_id": family["_id"], "revision": family["revision"]}, {"_id": 1}):
++            raise HTTPException(409, "Family or consent changed while generating the report. Refresh.")
++        total = sum(row["supported_spending_paise"] for row in reports)
++        target = family["budgets"].get(month)
++        return {"month": month, "generated_at": now(), "members": reports, "supported_spending_paise": total,
++                "budget_paise": target, "remaining_paise": None if target is None else target - total,
++                "scope": "confirmed_delivered_grocery_after_consent", "offline_shop_mode_paise": None}
++
++    async def list_context(user, revision):
++        family, member = await find_member(user)
++        if not family["shared_list_enabled"] or not member["use_shared_list"]:
++            raise HTTPException(403, "Shared list access is disabled")
++        if family["revision"] != revision:
++            raise HTTPException(409, "Shared list changed. Refresh before editing.")
++        return family, member
++
++    @router.post("/items", status_code=201)
++    async def add_item(body: EditItem, user=Depends(active_customer)):
++        family, member = await list_context(user, body.revision)
++        if len(family["items"]) >= 100:
++            raise HTTPException(409, "Shared list is full")
++        item = {"id": uuid4().hex, "label": body.label, "quantity": body.quantity,
++                "added_by": member["id"], "modified_by": member["id"]}
++        await update(family, member, {"items": [*family["items"], item]}, "item_added", item["id"])
++        return item
++
++    @router.put("/items/{item_id}")
++    async def edit_item(item_id: str, body: EditItem, user=Depends(active_customer)):
++        family, member = await list_context(user, body.revision)
++        if not any(item["id"] == item_id for item in family["items"]):
++            raise HTTPException(404, "List item not found")
++        items = [{**item, "label": body.label, "quantity": body.quantity, "modified_by": member["id"]}
++                 if item["id"] == item_id else item for item in family["items"]]
++        await update(family, member, {"items": items}, "item_edited", item_id)
++        return {"saved": True}
++
++    @router.delete("/items/{item_id}")
++    async def delete_item(item_id: str, revision: int, user=Depends(active_customer)):
++        family, member = await list_context(user, revision)
++        items = [item for item in family["items"] if item["id"] != item_id]
++        if len(items) == len(family["items"]):
++            raise HTTPException(404, "List item not found")
++        await update(family, member, {"items": items}, "item_removed", item_id)
++        return {"removed": True}
++
++    return router
+--- a/backend/chand_premium.py
++++ b/backend/chand_premium.py
+@@ -114,12 +114,12 @@
+         }, upsert=True)
+         return {"month": month, "amount_paise": body.amount_paise}
+ 
+-    @router.get("/budgets/{month}")
+-    async def read_budget(month: str, user=Depends(active_customer)):
++    async def grocery_summary(owner_id, month, since=None):
+         start, end = month_bounds(month)
+-        budget = await database().chand_premium_budgets.find_one({"_id": f'{user["id"]}:{month}'})
++        if since:
++            start = max(start, utc(since))
+         # Cash basis for supported completed Grocery purchases only. No inferred offline purchases.
+-        rows = database().orders.find({"customer_id": user["id"], "status": "delivered", "$or": [
++        rows = database().orders.find({"customer_id": owner_id, "status": "delivered", "$or": [
+             {"payment_method": "cod", "cash_collection_confirmed_at": {"$gte": start, "$lt": end}},
+             {"payment_method": "online_razorpay", "paid_at": {"$gte": start, "$lt": end}},
+         ]}).limit(501)
+@@ -153,10 +153,15 @@
+                 net = evidence["remaining_paise"]
+             spending += net
+             count += 1
++        return {"supported_spending_paise": spending, "included_orders": count, "excluded_review_orders": excluded}
++
++    @router.get("/budgets/{month}")
++    async def read_budget(month: str, user=Depends(active_customer)):
++        summary = await grocery_summary(user["id"], month)
++        budget = await database().chand_premium_budgets.find_one({"_id": f'{user["id"]}:{month}'})
+         target = (budget or {}).get("amount_paise")
+-        return {"month": month, "amount_paise": target, "supported_spending_paise": spending,
+-                "supported_remaining_paise": None if target is None else target - spending,
+-                "included_orders": count, "excluded_review_orders": excluded,
++        return {"month": month, "amount_paise": target, **summary,
++                "supported_remaining_paise": None if target is None else target - summary["supported_spending_paise"],
+                 "scope": "delivered_confirmed_cod_and_linked_razorpay_grocery_only"}
+ 
+     def conversations():
+@@ -222,4 +227,7 @@
+             raise HTTPException(404, "Conversation not found")
+         return {"deleted": True}
+ 
++    from chand_family import family_router
++
++    router.include_router(family_router(database, active_customer, current_user, now_utc, utc, grocery_summary, month_bounds, upload_rate_limit))
+     return router
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -11278,6 +11278,8 @@
+     await db.password_resets.create_index("expires_at", expireAfterSeconds=0)
+     await db.restaurant_support.create_index([("user_id", 1), ("created_at", -1)])
+     await db.restaurant_support.create_index([("user_id", 1), ("request_id", 1)], unique=True, partialFilterExpression={"request_id": {"$type": "string"}})
++    await db.chand_premium_families.create_index("members.user_id", unique=True, partialFilterExpression={"status": "active"})
++    await db.chand_premium_families.create_index("invitations.digest", sparse=True)
+     await db.chand_premium_conversations.create_index([("owner_id", 1), ("updated_at", -1), ("_id", -1)])
+     await db.restaurant_carts.create_index("user_id", unique=True)
+     await db.service_providers.create_index("owner_id", unique=True, sparse=True)
+--- a/frontend/app/chand.tsx
++++ b/frontend/app/chand.tsx
+@@ -1,3 +1,4 @@
++import { ChandFamily } from "@/src/components/ChandFamily";
+ import { alternativeOffers, catalogOffers, matchesNeed, normalizeShopping, rankComparableOffers, shoppingIntent, type ShoppingOffer } from "@/src/lib/chand-shopping";
+ import Feather from "@react-native-vector-icons/feather";
+ import { Image } from "expo-image";
+@@ -981,6 +982,7 @@
+             setPremiumOpen(!premiumOpen);
+             if (!premiumOpen) void refreshPremium();
+           }}><Text style={styles.supportSecondaryText}>Chand Premium · Private history</Text></Pressable>
++          {premiumOpen && <ChandFamily />}
+           {premiumOpen && <>
+             {premiumBusy && <ActivityIndicator />}
+             {premiumNotice ? <Text style={styles.feedbackHint}>{premiumNotice}</Text> : null}
+--- /dev/null
++++ b/frontend/src/components/ChandFamily.tsx
+@@ -0,0 +1,198 @@
++import { useState } from "react";
++import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
++
++import { api } from "@/src/lib/api";
++import { makeStyles } from "@/src/theme";
++
++type Item = { id: string; label: string; quantity: number; added_by: string; modified_by: string };
++type Family = {
++  name: string; member_limit: number; revision: number; me: string; is_admin: boolean;
++  sharing_terms: string; sharing_since: string | null; use_shared_list: boolean; shared_list_enabled: boolean;
++  members: { id: string; role: string }[];
++  invitations: { id: string; expires_at: string }[];
++  items: Item[] | null;
++};
++type Report = {
++  month: string; generated_at: string; supported_spending_paise: number; budget_paise: number | null;
++  remaining_paise: number | null;
++  members: { member: string; supported_spending_paise: number; included_orders: number; excluded_review_orders: number }[];
++};
++const base = "/chand/premium/family";
++const rupees = (paise: number) => `₹${(paise / 100).toFixed(2)}`;
++
++export function ChandFamily() {
++  const styles = useStyles();
++  const [family, setFamily] = useState<Family | null>();
++  const [busy, setBusy] = useState(false);
++  const [notice, setNotice] = useState("");
++  const [name, setName] = useState("");
++  const [email, setEmail] = useState("");
++  const [code, setCode] = useState("");
++  const [created, setCreated] = useState("");
++  const [preview, setPreview] = useState<{ name: string; expires_at: string; sharing_terms: string; sharing_terms_version: number }>();
++  const [month, setMonth] = useState(() => {
++    const parts = new Intl.DateTimeFormat("en", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit" }).formatToParts(new Date());
++    return `${parts.find((part) => part.type === "year")?.value}-${parts.find((part) => part.type === "month")?.value}`;
++  });
++  const [report, setReport] = useState<Report>();
++  const [budget, setBudget] = useState("");
++  const [label, setLabel] = useState("");
++  const [quantity, setQuantity] = useState("1");
++  const [editing, setEditing] = useState<{ id: string; revision: number }>();
++  const [exitPending, setExitPending] = useState(false);
++
++  const refresh = async () => { setFamily(await api.get<Family | null>(base)); };
++  const run = async (work: () => Promise<unknown>, success?: string, reload = true) => {
++    if (busy) return;
++    setBusy(true);
++    setNotice("");
++    setReport(undefined);
++    try {
++      await work();
++      if (reload) await refresh();
++      if (success) setNotice(success);
++    } catch (error) {
++      const result = error as { status?: number; message?: string };
++      if (result.status === 401 || result.status === 403 || (result.status === 404 && family)) setFamily(undefined);
++      setNotice(result.message || "Family request failed. Refresh before retrying.");
++    } finally { setBusy(false); }
++  };
++
++  const button = (text: string, action: () => void, disabled = false) => (
++    <Pressable accessibilityRole="button" disabled={busy || disabled} onPress={action} style={styles.button}>
++      <Text style={styles.buttonText}>{text}</Text>
++    </Pressable>
++  );
++  const memberName = (id: string) => id === family?.me ? "You" : `Member ${id.slice(0, 6)}`;
++
++  return <View style={styles.panel} testID="chand-family">
++    <Text style={styles.heading}>Family Account</Text>
++    {button(family === undefined ? "Load family" : "Refresh family", () => void run(refresh, undefined, false))}
++    {busy && <ActivityIndicator />}
++    {notice ? <Text accessibilityLiveRegion="polite" style={styles.text}>{notice}</Text> : null}
++    {family === null && <>
++      <TextInput style={styles.input} accessibilityLabel="Family name" value={name} onChangeText={setName} maxLength={80} />
++      {button("Create family", () => void run(() => api.post(base, { name: name.trim() }), "Family created."), !name.trim())}
++      <TextInput style={styles.input} accessibilityLabel="Invitation code" value={code}
++        autoCapitalize="none" autoCorrect={false} maxLength={100}
++        onChangeText={(value) => { setCode(value); setPreview(undefined); }} />
++      {button("Review invitation", () => void run(async () => {
++        setPreview(await api.post<NonNullable<typeof preview>>(`${base}/invitation-preview`, { code: code.trim() }));
++      }, undefined, false), code.trim().length < 30)}
++      {preview && <>
++        <Text style={styles.heading}>{preview.name}</Text>
++        <Text style={styles.text}>Expires {new Date(preview.expires_at).toLocaleString()}</Text>
++        <Text style={styles.text}>{preview.sharing_terms}</Text>
++        {[false, true].map((share_totals) => <View key={String(share_totals)}>
++          {button(share_totals ? "Join and share monthly totals" : "Join without sharing totals", () => void run(async () => {
++            await api.post(`${base}/join`, { code: code.trim(), share_totals, sharing_terms_version: preview.sharing_terms_version });
++            setCode(""); setPreview(undefined);
++          }, "Joined family."))}
++        </View>)}
++        {button("Reject invitation", () => void run(async () => {
++          await api.post(`${base}/reject`, { code: code.trim() });
++          setCode(""); setPreview(undefined);
++        }, "Invitation rejected."))}
++      </>}
++    </>}
++    {family && <>
++      <Text style={styles.heading}>{family.name} · {family.members.length}/{family.member_limit}</Text>
++      <Text style={styles.text}>{family.sharing_terms}</Text>
++      <Text style={styles.text}>{family.sharing_since ? "Your monthly totals are shared." : "Your monthly totals are private."}</Text>
++      {button(family.sharing_since ? "Withdraw spending consent" : "Allow monthly totals sharing", () => void run(
++        () => family.sharing_since ? api.post(`${base}/withdraw-sharing`, {}) :
++          api.put(`${base}/preferences`, { share_totals: true, use_shared_list: family.use_shared_list }),
++        "Sharing preference saved."))}
++      {button(family.use_shared_list ? "Disable my shared list access" : "Enable my shared list access", () => void run(
++        () => api.put(`${base}/preferences`, { share_totals: Boolean(family.sharing_since), use_shared_list: !family.use_shared_list }),
++        "List preference saved."))}
++      {family.members.map((member) => <View style={styles.row} key={member.id}>
++        <Text style={styles.text}>{memberName(member.id)} · {member.role}</Text>
++        {family.is_admin && member.role === "member" && button("Remove member", () => void run(
++          () => api.del(`${base}/members/${member.id}`), "Member removed."))}
++      </View>)}
++      {family.is_admin && <>
++        <Text style={styles.heading}>Invite a family member</Text>
++        <Text style={styles.text}>Use the email of an existing COME-IN customer account.</Text>
++        <TextInput accessibilityLabel="Invitee account email" style={styles.input} value={email}
++          onChangeText={setEmail} autoCapitalize="none" keyboardType="email-address" />
++        {button("Create invitation", () => void run(async () => {
++          const invitation = await api.post<{ code: string }>(`${base}/invitations`, { email: email.trim() });
++          setCreated(invitation.code);
++        }, "Invitation created. Share the code only with the intended person."), !email.trim())}
++        {created ? <Text selectable style={styles.text} testID="family-invitation-code">{created}</Text> : null}
++        {family.invitations.map((invite) => <View style={styles.row} key={invite.id}>
++          <Text style={styles.text}>Expires {new Date(invite.expires_at).toLocaleString()}</Text>
++          {button("Revoke invitation", () => void run(async () => {
++            await api.del(`${base}/invitations/${invite.id}`); setCreated("");
++          }, "Invitation revoked."))}
++        </View>)}
++        {button(family.shared_list_enabled ? "Disable family list" : "Enable family list", () => void run(
++          () => api.put(`${base}/settings`, { shared_list_enabled: !family.shared_list_enabled }), "Family setting saved."))}
++      </>}
++      <Text style={styles.heading}>Monthly family report</Text>
++      <Text style={styles.text}>Supported Grocery only. Offline Shop Mode totals are unavailable.</Text>
++      <TextInput style={styles.input} accessibilityLabel="Family report month" value={month} maxLength={7}
++        onChangeText={(text) => { setMonth(text); setReport(undefined); }} />
++      {button("View family spending", () => void run(async () => {
++        setReport(await api.get<Report>(`${base}/reports/${encodeURIComponent(month)}`));
++      }, undefined, false))}
++      {family.is_admin && <>
++        <TextInput style={styles.input} accessibilityLabel="Family budget in rupees" keyboardType="decimal-pad"
++          value={budget} onChangeText={setBudget} />
++        {button("Save family budget", () => void run(() => api.put(`${base}/budgets/${encodeURIComponent(month)}`,
++          { amount_paise: Math.round(Number(budget) * 100) }), "Family budget saved."), !/^\d+(\.\d{1,2})?$/.test(budget) || Number(budget) <= 0)}
++      </>}
++      {report && <>
++        <Text style={styles.heading} testID="family-report-total">Supported spending {rupees(report.supported_spending_paise)}</Text>
++        <Text style={styles.text}>{report.month} · {new Date(report.generated_at).toLocaleString()}</Text>
++        {!report.members.length && <Text style={styles.text}>No members are sharing totals.</Text>}
++        {report.members.map((row) => <Text style={styles.text} key={row.member}>{memberName(row.member)} · {rupees(row.supported_spending_paise)} · {row.included_orders} included · {row.excluded_review_orders} needs review</Text>)}
++        {report.remaining_paise !== null && <Text style={styles.text}>Remaining for supported purchases {rupees(report.remaining_paise)}</Text>}
++      </>}
++      {family.items && <>
++        <Text style={styles.heading}>Shared shopping list</Text>
++        <Text style={styles.text}>Items stay in this list until a customer shops separately.</Text>
++        {!family.items.length && <Text style={styles.text}>The shared list is empty.</Text>}
++        {family.items.map((item) => <View style={styles.row} key={item.id}>
++          <Text style={styles.text}>{item.label} × {item.quantity} · Added by {memberName(item.added_by)} · Edited by {memberName(item.modified_by)}</Text>
++          {button("Edit item", () => { setEditing({ id: item.id, revision: family.revision }); setLabel(item.label); setQuantity(String(item.quantity)); })}
++          {button("Remove item", () => void run(() => api.del(`${base}/items/${item.id}?revision=${family.revision}`), "Item removed."))}
++        </View>)}
++        <TextInput style={styles.input} accessibilityLabel="Shared item name" value={label} onChangeText={setLabel} maxLength={100} />
++        <TextInput style={styles.input} accessibilityLabel="Shared item quantity" value={quantity} onChangeText={setQuantity}
++          keyboardType="number-pad" maxLength={4} />
++        {button(editing ? "Save item edit" : "Add shared item", () => void run(async () => {
++          const body = { revision: editing?.revision ?? family.revision, label: label.trim(), quantity: Number(quantity) };
++          if (editing) await api.put(`${base}/items/${editing.id}`, body);
++          else await api.post(`${base}/items`, body);
++          setEditing(undefined); setLabel(""); setQuantity("1");
++        }, "Shared list saved."), !label.trim() || !/^\d+$/.test(quantity))}
++        {editing && button("Cancel edit", () => { setEditing(undefined); setLabel(""); setQuantity("1"); })}
++      </>}
++      {!exitPending ? button(family.is_admin ? "Close my family" : "Leave family", () => setExitPending(true)) : <>
++        {button("Confirm leaving", () => void run(async () => {
++          await api.del(`${base}/membership`); setExitPending(false); setCreated("");
++        }, "Left family. Your personal account is unchanged."))}
++        {button("Keep membership", () => setExitPending(false))}
++      </>}
++    </>}
++    {family === undefined && notice && <>
++      {button("Withdraw my spending consent", () => void run(() => api.post(`${base}/withdraw-sharing`, {}), "Consent withdrawn.", false))}
++      {exitPending
++        ? button("Confirm leaving", () => void run(async () => { await api.del(`${base}/membership`); setExitPending(false); }, "Left family.", false))
++        : button("Leave family", () => setExitPending(true))}
++    </>}
++  </View>;
++}
++
++const useStyles = makeStyles((color) => ({
++  panel: { padding: 12, gap: 8, borderWidth: 1, borderColor: color.border, borderRadius: 12, backgroundColor: color.surface },
++  heading: { color: color.onSurface, fontWeight: "700" },
++  text: { color: color.onSurface, fontSize: 13 },
++  row: { gap: 6 },
++  input: { padding: 8, minHeight: 40, borderWidth: 1, borderColor: color.border, borderRadius: 8, color: color.onSurface },
++  button: { alignSelf: "flex-start", padding: 8, minHeight: 40, justifyContent: "center",
++    borderWidth: 1, borderColor: color.border, borderRadius: 8, backgroundColor: color.surfaceSecondary },
++  buttonText: { color: color.onSurface, fontWeight: "600" },
++}));
+--- a/scripts/mongo/comein_mongo.py
++++ b/scripts/mongo/comein_mongo.py
+@@ -105,7 +105,7 @@
+ def collections_used():
+     src = SERVER.read_text()
+     names = set(re.findall(r"\bdb\.([a-z_][a-z0-9_]*)\.", src)) | set(re.findall(r"\bdb\[\"([a-z_][a-z0-9_]*)\"\]", src))
+-    premium = (SERVER.parent / "chand_premium.py").read_text()
++    premium = "\n".join((SERVER.parent / name).read_text() for name in ("chand_premium.py", "chand_family.py"))
+     names.update(re.findall(r"\bdatabase\(\)\.([a-z_][a-z0-9_]*)\b", premium))
+     return sorted(n for n in names if n not in {"command", "client"})
+ 
+--- a/backend/tests/test_mongo_portability_tool.py
++++ b/backend/tests/test_mongo_portability_tool.py
+@@ -38,20 +38,20 @@
+ 
+ def test_index_inventory_includes_both_startup_initializers_exactly_once():
+     specs = comein_mongo.index_specs()
+-    assert len(specs) == 83
++    assert len(specs) == 85
+     assert any(spec["collection"] == "chand_premium_conversations" and spec["keys"] == [("owner_id", 1), ("updated_at", -1), ("_id", -1)] for spec in specs)
+     assert Counter(spec["initializer"] for spec in specs) == {
+-        "_startup": 77,
++        "_startup": 79,
+         "ensure_delivery_partner_indexes": 6,
+     }
+-    assert len({(spec["collection"], tuple(spec["keys"]), repr(sorted(spec["options"].items()))) for spec in specs}) == 83
++    assert len({(spec["collection"], tuple(spec["keys"]), repr(sorted(spec["options"].items()))) for spec in specs}) == 85
+ 
+ 
+-def test_spec_and_init_use_complete_83_index_inventory():
++def test_spec_and_init_use_complete_85_index_inventory():
+     db = _Database()
+     result = comein_mongo.init_db(db)
+-    assert result["indexes_ensured"] == 83
+-    assert sum(len(collection.indexes) for collection in db.collections.values()) == 83
++    assert result["indexes_ensured"] == 85
++    assert sum(len(collection.indexes) for collection in db.collections.values()) == 85
+     assert comein_mongo.missing_indexes(db) == []
+ 
+ 
+@@ -76,7 +76,7 @@
+     assert any(spec["collection"] in entry for entry in comein_mongo.missing_indexes(db))
+ 
+ 
+-def test_health_reports_all_83_indexes_and_index_status(monkeypatch):
++def test_health_reports_all_85_indexes_and_index_status(monkeypatch):
+     db = _Database()
+     comein_mongo.init_db(db)
+ 
+@@ -103,7 +103,7 @@
+     monkeypatch.setattr(comein_mongo, "client_for", lambda _url: _Client())
+     monkeypatch.setattr(comein_mongo, "verify_transactions", lambda _client, _db: {"ok": True})
+     result = comein_mongo.health("mongodb://localhost:27017", "comein_test")
+-    assert result["indexes_expected"] == 83
++    assert result["indexes_expected"] == 85
+     assert result["indexes_missing"] == []
+     assert result["indexes_ok"] is True
+     assert result["ok"] is True
+@@ -145,15 +145,15 @@
+ def test_index_init_returns_only_after_all_declared_indexes_verify():
+     db = _Database()
+     result = comein_mongo.init_db(db)
+-    assert result["indexes_ensured"] == 83
+-    assert result["indexes_verified"] == 83
++    assert result["indexes_ensured"] == 85
++    assert result["indexes_verified"] == 85
+ 
+ 
+ def test_application_collection_inventory_includes_catalogue_audit_and_payment_collections():
+     collections = set(comein_mongo.collections_used())
+     assert "financial_policy_drafts" in collections
+-    assert {"chand_premium_conversations", "chand_premium_budgets", "chand_premium_entitlements"} <= collections
+-    assert len(collections) == 64
++    assert {"chand_premium_conversations", "chand_premium_budgets", "chand_premium_entitlements", "chand_premium_families"} <= collections
++    assert len(collections) == 65
+     assert {"catalogue_import_jobs", "catalogue_import_audit", "grocery_payments", "restaurant_payments", "financial_ledger", "security_locks", "premium_exposure"} <= collections
+ 
+ 
