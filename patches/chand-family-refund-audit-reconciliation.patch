@@ -1,0 +1,110 @@
+--- a/backend/chand_family_accounting.py
++++ b/backend/chand_family_accounting.py
+@@ -1,4 +1,5 @@
+ """Attribute Grocery receipts only where the stored financial evidence balances."""
++from datetime import datetime
+ 
+ 
+ async def reconciled_lines(database, order, net, refunded, evidence, amount_to_paise, line_amount):
+@@ -39,8 +40,9 @@
+     if not refunded:
+         return amounts
+ 
+-    settled = {row["id"]: row["amount"] for row in evidence["refunds"] if row["status"] in {"processed", "refunded"}}
+-    if not settled or len(settled) > 100 or sum(settled.values()) != refunded:
++    completed = [row for row in evidence["refunds"] if row["status"] in {"processed", "refunded"}]
++    settled = {row["id"]: row["amount"] for row in completed}
++    if not settled or len(completed) != len(settled) or len(settled) > 100 or sum(settled.values()) != refunded:
+         raise ValueError("Refund totals cannot be attributed")
+     keys = [f"coupon-partial:grocery:{order_id}:{rid}" for rid in settled]
+     allocations = await database.financial_audit.find({
+@@ -50,29 +52,42 @@
+     if {record["refund_id"] for record in allocations} != set(settled) or len(allocations) != len(settled):
+         raise ValueError("Provider refund lacks its corresponding line audit")
+ 
++    if len(allocations) > 1:
++        # The audit may be returned in ID order, which differs from the
++        # order in which quantities were restored.
++        if any(not isinstance(event.get("created_at"), datetime) for event in allocations):
++            raise ValueError("Refund audit order is unavailable")
++        allocations.sort(key=lambda event: (event["created_at"], event["refund_id"]))
++
+     quantities = {}
++    credits = {}
+     for event in allocations:
+         accepted = event["quantities"]
+         if event["include_tax"] or not accepted or set(event["line_indexes"]) != set(accepted):
+             raise ValueError("Unsupported tax or line allocation")
++        event_credit = 0
+         for key, units in accepted.items():
+             if key not in discounts or type(units) is not int or units <= 0:
+                 raise ValueError("Invalid refunded quantity")
+-            quantities[key] = quantities.get(key, 0) + units
++            index = int(key)
++            original_units = coupon["item_quantities"][key]
++            prior = quantities.get(key, 0)
++            cumulative = prior + units
++            if (type(original_units) is not int or cumulative > original_units
++                    or order["items"][index]["qty"] != original_units):
++                raise ValueError("Refund quantity does not match the order snapshot")
++            # Match the restoration audit's cumulative rounding for this
++            # event, so an equal receipt total cannot hide offsetting errors.
++            basis = amounts[index]
++            credit = basis * cumulative // original_units - basis * prior // original_units
++            event_credit += credit
++            credits[index] = credits.get(index, 0) + credit
++            quantities[key] = cumulative
++        if event_credit != settled[event["refund_id"]]:
++            raise ValueError("Provider refund does not match its reviewed line allocation")
+ 
+     if quantities != coupon["partially_released_quantities"]:
+         raise ValueError("Refund audit and receipt quantity totals differ")
+-    allocated = 0
+-    for key, units in quantities.items():
+-        index = int(key)
+-        original_units = coupon["item_quantities"][key]
+-        if type(original_units) is not int or not 0 < units <= original_units or order["items"][index]["qty"] != original_units:
+-            raise ValueError("Refund quantity does not match the order snapshot")
+-        # The approved checkout restoration rule telescopes over cumulative
+-        # quantities. Rounding each recorded event separately would lose paise.
+-        credit = amounts[index] * units // original_units
++    for index, credit in credits.items():
+         amounts[index] -= credit
+-        allocated += credit
+-    if allocated != refunded:
+-        raise ValueError("Refund cash does not match reviewed line allocation")
+     return amounts
+--- a/backend/tests/test_chand_family_finalization.py
++++ b/backend/tests/test_chand_family_finalization.py
+@@ -1,5 +1,6 @@
+ """Consent-independent financial attribution and multilingual export contracts."""
+ import asyncio
++from datetime import datetime
+ from io import BytesIO
+ from types import SimpleNamespace
+ 
+@@ -19,8 +20,10 @@
+ 
+     audit = Audit()
+     audit.rows = [
+-        {"refund_id": "part1", "line_indexes": ["0"], "quantities": {"0": 1}, "include_tax": False},
+-        {"refund_id": "part2", "line_indexes": ["0"], "quantities": {"0": 1}, "include_tax": False},
++        {"refund_id": "part2", "line_indexes": ["0"], "quantities": {"0": 1}, "include_tax": False,
++         "created_at": datetime(2026, 12, 2)},
++        {"refund_id": "part1", "line_indexes": ["0"], "quantities": {"0": 1}, "include_tax": False,
++         "created_at": datetime(2026, 12, 1)},
+     ]
+     lines = [{"qty": 3, "line_total": 90}, {"qty": 1, "line_total": 20}]
+     order = {"_id": "fixture-order", "items": lines, "total": 110, "delivery_fee": 1, "coupon_discount": 1,
+@@ -39,6 +42,11 @@
+         assert await attributed(5067, 5933, evidence) == [(lines[0], 2967), (lines[1], 2000)]
+         assert audit.query["_id"]["$in"] == ["coupon-partial:grocery:fixture-order:part1", "coupon-partial:grocery:fixture-order:part2"]
+         assert await attributed(5066, 5933, evidence) is None
++        evidence["refunds"][0]["amount"], evidence["refunds"][1]["amount"] = 2967, 2966
++        assert await attributed(5067, 5933, evidence) is None
++        evidence["refunds"][0]["amount"], evidence["refunds"][1]["amount"] = 2966, 2967
++        audit.rows[0].pop("created_at")
++        assert await attributed(5067, 5933, evidence) is None
+         audit.rows.pop()
+         assert await attributed(5067, 5933, evidence) is None
+         order["reward_discount"] = 1
