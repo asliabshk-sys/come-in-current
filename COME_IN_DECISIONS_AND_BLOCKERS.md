@@ -1117,3 +1117,8 @@ The external gates are qualified GST and statutory issuance approval, Razorpay T
 ## Chand AI Phase 1 — 2 December 2026
 
 The inline design was visible. A downloadable original Chand AI logo or reference source is needed to integrate exact artwork, and the Hinglish response preference has no dedicated field in the existing endpoint. [Phase 1 report](evidence/chand-ui-phase1-20261202/REPORT.md)
+
+
+## Chand Family Account finalization — 3 December 2026 (Asia/Kolkata)
+
+Offline spending requires a completed authenticated purchase source and lifecycle evidence. Account deletion requires the approved account lifecycle, retention and administrator disposition. Exact line-level refund amounts require authoritative allocations. Real provider tariffs and operating cost inputs are required for ₹99 pricing approval. [Acceptance report](evidence/chand-family-account-finalization-20261203/REPORT.md)

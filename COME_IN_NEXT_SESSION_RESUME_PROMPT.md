@@ -283,3 +283,8 @@ Start from the remote `work` head and this final report. Reconstruct the applica
 ## Chand AI Phase 1 — 2 December 2026
 
 Review the Chand AI Phase 1 report and use the original artwork file when it is available. Preserve the existing text route, navigation, and provider API contract. [Phase 1 report](evidence/chand-ui-phase1-20261202/REPORT.md)
+
+
+## Chand Family Account finalization — 3 December 2026 (Asia/Kolkata)
+
+Fetch and verify `origin/work`, read this checkpoint and apply the finalization patch after `chand-premium-family-reporting.patch` if reconstructing. Resume with the authoritative Offline Shop Mode purchase contract and approved account deletion/retention workflow. Continue line-level refund attribution, PDF Indic formatting, notification delivery validation and commercial measurements when those inputs are available. [Acceptance report](evidence/chand-family-account-finalization-20261203/REPORT.md)

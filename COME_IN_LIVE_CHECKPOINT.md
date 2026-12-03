@@ -1043,3 +1043,8 @@ The recovery commit `519394af84ea54820b2f7bf5b58fb4c64515c20d` was verified on G
 ## Chand AI Phase 1 — 2 December 2026
 
 Chand AI Phase 1 is partially completed. The tested source is in /workspace/coupon-recovered. Apply the scoped Chand AI patch after the final coupon patch sequence. [Phase 1 report](evidence/chand-ui-phase1-20261202/REPORT.md)
+
+
+## Chand Family Account finalization — 3 December 2026 (Asia/Kolkata)
+
+Family Account finalization starts from `c00914a2828759da631dca5d1d27e1aa8f86aaa1`. The scoped patch adds consented product rows, QR invitations, PDF/XLSX and in-app budget notices. The seven-item gate remains open. [Acceptance report](evidence/chand-family-account-finalization-20261203/REPORT.md)

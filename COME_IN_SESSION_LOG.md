@@ -1047,3 +1047,8 @@ Fresh final verification had 710 backend passes, zero failures and one object-st
 ## Chand AI Phase 1 — 2 December 2026
 
 Phase 1 passed 67 contract tests, 11 party-planner assertions, TypeScript, ESLint, Expo export, and Chromium checks at 320×568, 390×844 and 430×932. [Phase 1 report](evidence/chand-ui-phase1-20261202/REPORT.md)
+
+
+## Chand Family Account finalization — 3 December 2026 (Asia/Kolkata)
+
+Applied the Family-only patch to recovered source, exercised consent and financial fixtures in a disposable MongoDB replica set, decoded the QR and inspected both export outputs. Browser and regression commands and results are preserved with the acceptance report. [Acceptance report](evidence/chand-family-account-finalization-20261203/REPORT.md)
