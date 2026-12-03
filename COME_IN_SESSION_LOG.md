@@ -1052,3 +1052,8 @@ Phase 1 passed 67 contract tests, 11 party-planner assertions, TypeScript, ESLin
 ## Chand Family Account finalization — 3 December 2026 (Asia/Kolkata)
 
 Applied the Family-only patch to recovered source, exercised consent and financial fixtures in a disposable MongoDB replica set, decoded the QR and inspected both export outputs. Browser and regression commands and results are preserved with the acceptance report. [Acceptance report](evidence/chand-family-account-finalization-20261203/REPORT.md)
+
+
+## Chand Family Account release readiness — 3 December 2026 (Asia/Kolkata)
+
+Added Hindi/Punjabi/Latin PDF output, verified coupon/refund allocation, a background in-app budget worker and password-confirmed deletion requests. The six-member usage profile uses disposable accounting data. [Acceptance report](evidence/chand-family-account-release-20261203/REPORT.md)

@@ -1122,3 +1122,8 @@ The inline design was visible. A downloadable original Chand AI logo or referenc
 ## Chand Family Account finalization — 3 December 2026 (Asia/Kolkata)
 
 Offline spending requires a completed authenticated purchase source and lifecycle evidence. Account deletion requires the approved account lifecycle, retention and administrator disposition. Exact line-level refund amounts require authoritative allocations. Real provider tariffs and operating cost inputs are required for ₹99 pricing approval. [Acceptance report](evidence/chand-family-account-finalization-20261203/REPORT.md)
+
+
+## Chand Family Account release readiness — 3 December 2026 (Asia/Kolkata)
+
+Owner approved a reversible deletion-request stage and India/INR analysis on 3 December. Mobile push approval remains pending. Offline Shop Mode spending stays Unavailable. Final deletion/anonymization requires applicable retention rules and legal approval. Official pricing destinations were denied by the Cloud proxy. [Acceptance report](evidence/chand-family-account-release-20261203/REPORT.md)

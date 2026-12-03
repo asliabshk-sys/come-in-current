@@ -100,3 +100,8 @@ Coupon Tasks 1 and 4 are **IMPLEMENTED – EXTERNAL VALIDATION PENDING**. Tasks 
 ## Chand Family Account finalization — 3 December 2026 (Asia/Kolkata)
 
 Family Account is PARTIALLY IMPLEMENTED. The latest seven-item acceptance matrix records QR delivery, consented reports, exports and in-app notices plus the remaining financial, lifecycle and commercial gates. [Acceptance report](../evidence/chand-family-account-finalization-20261203/REPORT.md)
+
+
+## Chand Family Account release readiness — 3 December 2026 (Asia/Kolkata)
+
+Family Account remains PARTIALLY IMPLEMENTED. Latest acceptance matrix resolves the multilingual PDF gap and records remaining Offline Shop Mode, undocumented refund allocations, native QR, push approval, final retention/legal review and pricing gates. [Acceptance report](../evidence/chand-family-account-release-20261203/REPORT.md)

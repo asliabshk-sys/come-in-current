@@ -1,0 +1,4 @@
+low: 6 members, 60 completed test orders across two months, report median of 2 119.4 ms, single PDF 576.4 ms / 23787 bytes
+medium: 6 members, 180 completed test orders across two months, report median of 2 346.2 ms, single PDF 585.2 ms / 23631 bytes
+high: 6 members, 360 completed test orders across two months, report median of 2 499.0 ms, single PDF 629.5 ms / 23790 bytes
+PASS audited ₹28.33 refund on ₹85 captured; ₹56.67 attributed with complete audit, otherwise unallocated. Six-member family BSON: 4817 bytes

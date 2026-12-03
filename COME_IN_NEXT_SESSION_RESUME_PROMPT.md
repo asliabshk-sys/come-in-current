@@ -288,3 +288,8 @@ Review the Chand AI Phase 1 report and use the original artwork file when it is 
 ## Chand Family Account finalization — 3 December 2026 (Asia/Kolkata)
 
 Fetch and verify `origin/work`, read this checkpoint and apply the finalization patch after `chand-premium-family-reporting.patch` if reconstructing. Resume with the authoritative Offline Shop Mode purchase contract and approved account deletion/retention workflow. Continue line-level refund attribution, PDF Indic formatting, notification delivery validation and commercial measurements when those inputs are available. [Acceptance report](evidence/chand-family-account-finalization-20261203/REPORT.md)
+
+
+## Chand Family Account release readiness — 3 December 2026 (Asia/Kolkata)
+
+Verify origin/work and apply the release-readiness patch after the previous finalization patch if reconstructing. Resume with the Offline Shop Mode authoritative source or an approved contract decision, device environments for QR scanning, owner-approved push provider, legally approved deletion review/retention flow, and official regional rates plus measured support costs. [Acceptance report](evidence/chand-family-account-release-20261203/REPORT.md)

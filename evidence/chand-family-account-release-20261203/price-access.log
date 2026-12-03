@@ -1,0 +1,10 @@
+https://aws.amazon.com/lightsail/pricing/ curl: (56) CONNECT tunnel failed, response 403
+HTTP 000, proxy CONNECT 403
+https://www.mongodb.com/pricing curl: (56) CONNECT tunnel failed, response 403
+HTTP 000, proxy CONNECT 403
+https://aws.amazon.com/s3/pricing/ curl: (56) CONNECT tunnel failed, response 403
+HTTP 000, proxy CONNECT 403
+https://firebase.google.com/pricing curl: (56) CONNECT tunnel failed, response 403
+HTTP 000, proxy CONNECT 403
+https://razorpay.com/pricing/ curl: (56) CONNECT tunnel failed, response 403
+HTTP 000, proxy CONNECT 403

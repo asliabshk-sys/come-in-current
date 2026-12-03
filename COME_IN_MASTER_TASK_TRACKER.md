@@ -1241,3 +1241,8 @@ Chand AI now has a sixth tab, a text-only screen, four persisted language choice
 ## Chand Family Account finalization — 3 December 2026 (Asia/Kolkata)
 
 Family Account is PARTIALLY IMPLEMENTED. QR invitations are verified in Chromium and with a decoded token. Offline spending and account deletion are blocked. Product refund attribution, PDF Indic labels, notification background delivery and commercial costing retain the limits in the acceptance report. [Acceptance report](evidence/chand-family-account-finalization-20261203/REPORT.md)
+
+
+## Chand Family Account release readiness — 3 December 2026 (Asia/Kolkata)
+
+Family Account remains PARTIALLY IMPLEMENTED. Review the seven-item release acceptance matrix before closing the gate. [Acceptance report](evidence/chand-family-account-release-20261203/REPORT.md)
