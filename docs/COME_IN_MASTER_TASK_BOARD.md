@@ -105,3 +105,8 @@ Family Account is PARTIALLY IMPLEMENTED. The latest seven-item acceptance matrix
 ## Chand Family Account release readiness — 3 December 2026 (Asia/Kolkata)
 
 Family Account remains PARTIALLY IMPLEMENTED. Latest acceptance matrix resolves the multilingual PDF gap and records remaining Offline Shop Mode, undocumented refund allocations, native QR, push approval, final retention/legal review and pricing gates. [Acceptance report](../evidence/chand-family-account-release-20261203/REPORT.md)
+
+
+## Chand Family Account remaining work — 3 December 2026 (Asia/Kolkata)
+
+Family Account remains PARTIALLY IMPLEMENTED. Verified per-refund line attribution. Offline, native QR, push, final erasure and production-rate gates are recorded in the current report. [Acceptance report](../evidence/chand-family-remaining-work-20261203/REPORT.md)

@@ -1,0 +1,22 @@
+https://aws.amazon.com/lightsail/pricing/ curl: (56) CONNECT tunnel failed, response 403
+HTTP 000; proxy CONNECT 403
+https://www.mongodb.com/pricing curl: (56) CONNECT tunnel failed, response 403
+HTTP 000; proxy CONNECT 403
+https://aws.amazon.com/s3/pricing/ curl: (56) CONNECT tunnel failed, response 403
+HTTP 000; proxy CONNECT 403
+https://firebase.google.com/pricing curl: (56) CONNECT tunnel failed, response 403
+HTTP 000; proxy CONNECT 403
+https://firebase.google.com/docs/cloud-messaging curl: (56) CONNECT tunnel failed, response 403
+HTTP 000; proxy CONNECT 403
+https://docs.expo.dev/push-notifications/faq/ curl: (56) CONNECT tunnel failed, response 403
+HTTP 000; proxy CONNECT 403
+https://aws.amazon.com/sns/pricing/ curl: (56) CONNECT tunnel failed, response 403
+HTTP 000; proxy CONNECT 403
+https://razorpay.com/pricing/ curl: (56) CONNECT tunnel failed, response 403
+HTTP 000; proxy CONNECT 403
+https://www.meity.gov.in/ curl: (56) CONNECT tunnel failed, response 403
+HTTP 000; proxy CONNECT 403
+https://www.indiacode.nic.in/ curl: (56) CONNECT tunnel failed, response 403
+HTTP 000; proxy CONNECT 403
+https://cbic-gst.gov.in/ curl: (56) CONNECT tunnel failed, response 403
+HTTP 000; proxy CONNECT 403

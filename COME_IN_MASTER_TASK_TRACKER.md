@@ -1246,3 +1246,8 @@ Family Account is PARTIALLY IMPLEMENTED. QR invitations are verified in Chromium
 ## Chand Family Account release readiness — 3 December 2026 (Asia/Kolkata)
 
 Family Account remains PARTIALLY IMPLEMENTED. Review the seven-item release acceptance matrix before closing the gate. [Acceptance report](evidence/chand-family-account-release-20261203/REPORT.md)
+
+
+## Chand Family Account remaining work — 3 December 2026 (Asia/Kolkata)
+
+Family Account remains PARTIALLY IMPLEMENTED. Separate refund-event reconciliation passed. All seven acceptance statuses are in the current report. [Acceptance report](evidence/chand-family-remaining-work-20261203/REPORT.md)

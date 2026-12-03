@@ -1,0 +1,1 @@
+PASS injected pre-commit MongoDB failure returns 503, transaction rolls back, retry records one in-app notification

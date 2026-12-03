@@ -1053,3 +1053,8 @@ Family Account finalization starts from `c00914a2828759da631dca5d1d27e1aa8f86aaa
 ## Chand Family Account release readiness — 3 December 2026 (Asia/Kolkata)
 
 Family release readiness advances the verified `43b7032` checkpoint. Multilingual exports, evidence-based refund allocations, background in-app notices and reversible deletion requests are in the scoped release patch. [Acceptance report](evidence/chand-family-account-release-20261203/REPORT.md)
+
+
+## Chand Family Account remaining work — 3 December 2026 (Asia/Kolkata)
+
+Started from verified `4645c267`. The focused patch verifies each refund before attributing product spending and preserves existing reports and privacy controls. [Acceptance report](evidence/chand-family-remaining-work-20261203/REPORT.md)

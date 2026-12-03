@@ -1057,3 +1057,8 @@ Applied the Family-only patch to recovered source, exercised consent and financi
 ## Chand Family Account release readiness — 3 December 2026 (Asia/Kolkata)
 
 Added Hindi/Punjabi/Latin PDF output, verified coupon/refund allocation, a background in-app budget worker and password-confirmed deletion requests. The six-member usage profile uses disposable accounting data. [Acceptance report](evidence/chand-family-account-release-20261203/REPORT.md)
+
+
+## Chand Family Account remaining work — 3 December 2026 (Asia/Kolkata)
+
+Added refund-event reconciliation and verified current/prior month and opt-out. Full backend, Chromium, Mongo/API, TypeScript, lint and Expo checks were rerun. [Acceptance report](evidence/chand-family-remaining-work-20261203/REPORT.md)

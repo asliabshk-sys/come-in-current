@@ -293,3 +293,8 @@ Fetch and verify `origin/work`, read this checkpoint and apply the finalization 
 ## Chand Family Account release readiness — 3 December 2026 (Asia/Kolkata)
 
 Verify origin/work and apply the release-readiness patch after the previous finalization patch if reconstructing. Resume with the Offline Shop Mode authoritative source or an approved contract decision, device environments for QR scanning, owner-approved push provider, legally approved deletion review/retention flow, and official regional rates plus measured support costs. [Acceptance report](evidence/chand-family-account-release-20261203/REPORT.md)
+
+
+## Chand Family Account remaining work — 3 December 2026 (Asia/Kolkata)
+
+Verify origin/work, then obtain the Offline Shop purchase/settlement/refund contract. In parallel, obtain supported QR test devices, official India vendor rate sheets, owner push approval and the counsel-approved retention/anonymization schedule. Apply the refund patch after the Family release-readiness patch if reconstructing. [Acceptance report](evidence/chand-family-remaining-work-20261203/REPORT.md)

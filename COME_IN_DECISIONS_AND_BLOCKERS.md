@@ -1127,3 +1127,8 @@ Offline spending requires a completed authenticated purchase source and lifecycl
 ## Chand Family Account release readiness — 3 December 2026 (Asia/Kolkata)
 
 Owner approved a reversible deletion-request stage and India/INR analysis on 3 December. Mobile push approval remains pending. Offline Shop Mode spending stays Unavailable. Final deletion/anonymization requires applicable retention rules and legal approval. Official pricing destinations were denied by the Cloud proxy. [Acceptance report](evidence/chand-family-account-release-20261203/REPORT.md)
+
+
+## Chand Family Account remaining work — 3 December 2026 (Asia/Kolkata)
+
+No Offline Shop purchase ledger was found. Native devices, approved push, accessible official India tariffs and the counsel-approved retention and anonymization schedule remain open. [Acceptance report](evidence/chand-family-remaining-work-20261203/REPORT.md)
