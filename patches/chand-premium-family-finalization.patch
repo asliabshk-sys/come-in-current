@@ -1,0 +1,568 @@
+--- a/backend/chand_family.py
++++ b/backend/chand_family.py
+@@ -1,15 +1,17 @@
+ """Private, single-family membership and opt-in aggregate Grocery reports."""
+ import hashlib
++from base64 import b64encode
+ import os
+ import secrets
+ from datetime import timedelta
+ from uuid import uuid4
+ from zoneinfo import ZoneInfo
+ 
+-from fastapi import APIRouter, Depends, HTTPException
++from bson import ObjectId
++from fastapi import APIRouter, Depends, HTTPException, Response
+ from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, StringConstraints
+-from pymongo.errors import DuplicateKeyError
+-from typing import Annotated
++from pymongo.errors import DuplicateKeyError, PyMongoError
++from typing import Annotated, Literal
+ 
+ 
+ class StrictInput(BaseModel):
+@@ -40,6 +42,10 @@
+ 
+ class CategoryConsent(StrictInput):
+     enabled: bool
++
++
++class AlertThreshold(StrictInput):
++    percent: int = Field(ge=1, le=100)
+ 
+ 
+ class SharedSettings(StrictInput):
+@@ -64,7 +70,7 @@
+     return digest(f"{code_digest}:{email.strip().casefold()}")
+ 
+ 
+-def family_router(database, active_customer, current_user, now, utc, grocery_summary, month_bounds, rate_limit):
++def family_router(database, active_customer, current_user, now, utc, grocery_summary, month_bounds, rate_limit, transaction):
+     router = APIRouter(prefix="/family")
+     terms = "Share only your monthly supported Grocery totals and purchase counts from consent onward. Chats, profile, individual orders and payment details stay private."
+ 
+@@ -95,7 +101,9 @@
+         return {"name": family["name"], "status": family["status"], "created_at": family["created_at"],
+                 "member_limit": family["member_limit"], "revision": family["revision"], "me": member["id"],
+                 "is_admin": member["role"] == "admin", "use_shared_list": member["use_shared_list"],
+-                "sharing_since": member["sharing_since"], "category_sharing": bool(member.get("category_since")), "sharing_terms": terms,
++                "sharing_since": member["sharing_since"], "category_sharing": bool(member.get("category_since")),
++                "product_sharing": bool(member.get("product_since")), "budget_alerts": bool(member.get("budget_alerts")),
++                "threshold_percent": family.get("threshold_percent"), "sharing_terms": terms,
+                 "members": [{key: row[key] for key in ("id", "role", "joined_at")} for row in family["members"]],
+                 "shared_list_enabled": family["shared_list_enabled"],
+                 "items": family["items"] if can_list else None,
+@@ -152,7 +160,12 @@
+         invitation = {"id": uuid4().hex, "digest": hashed, "target": bound_email(hashed, body.email),
+                       "expires_at": expiry, "state": "pending", "target_user_id": str(target["_id"]) if target else None}
+         await update(family, member, {"invitations": [*active, invitation]}, "invited", invitation["id"])
+-        return {"id": invitation["id"], "code": code, "expires_at": expiry}
++        try:
++            from chand_family_documents import invitation_png
++            qr = b64encode(invitation_png(code)).decode("ascii")
++        except ImportError:
++            qr = None
++        return {"id": invitation["id"], "code": code, "expires_at": expiry, "qr_png": qr}
+ 
+     async def lookup(code, user):
+         hashed = digest(code.get_secret_value())
+@@ -208,6 +221,7 @@
+         family, member = await find_member(user)
+         updated = {**member, "sharing_since": (member["sharing_since"] or now()) if body.share_totals else None,
+                    "category_since": member.get("category_since") if body.share_totals else None,
++                   "product_since": member.get("product_since") if body.share_totals else None,
+                    "use_shared_list": body.use_shared_list}
+         await update(family, member, {"members": [updated if row == member else row for row in family["members"]]},
+                      "preferences_changed", member["id"])
+@@ -219,14 +233,75 @@
+         if body.enabled and not member["sharing_since"]:
+             raise HTTPException(409, "Enable monthly totals sharing first")
+         changed = {**member, "category_since": (member.get("category_since") or now()) if body.enabled else None}
++        if not body.enabled:
++            changed["product_since"] = None
+         await update(family, member, {"members": [changed if row == member else row for row in family["members"]]},
+                      "category_consent_changed", member["id"])
+         return {"saved": True}
+ 
++    @router.put("/product-consent")
++    async def product_consent(body: CategoryConsent, user=Depends(active_customer)):
++        family, member = await find_member(user)
++        if body.enabled and not member.get("category_since"):
++            raise HTTPException(409, "Enable category sharing first")
++        changed = {**member, "product_since": (member.get("product_since") or now()) if body.enabled else None}
++        await update(family, member, {"members": [changed if row == member else row for row in family["members"]]},
++                     "product_consent_changed", member["id"])
++        return {"saved": True}
++
++    @router.put("/budget-alert-threshold")
++    async def threshold(body: AlertThreshold, user=Depends(active_customer)):
++        family, member = await find_member(user, admin=True)
++        await update(family, member, {"threshold_percent": body.percent}, "alert_threshold_changed")
++        return {"saved": True}
++
++    @router.put("/budget-alert-preference")
++    async def alert_preference(body: CategoryConsent, user=Depends(active_customer)):
++        family, member = await find_member(user)
++        changed = {**member, "budget_alerts": body.enabled}
++        await update(family, member, {"members": [changed if row == member else row for row in family["members"]]},
++                     "alert_preference_changed", member["id"])
++        return {"saved": True}
++
++    async def budget_notice(family, month, total, target):
++        percentage = family.get("threshold_percent")
++        if (not percentage or not target or total * 100 < target * percentage or
++                month != now().astimezone(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m")):
++            return
++        recipients = [member["user_id"] for member in family["members"] if member.get("budget_alerts")]
++        if not recipients:
++            return
++        deliveries = database().notifications
++        eligible = await database().chand_premium_entitlements.find({
++            "_id": {"$in": recipients}, "status": "active", "expires_at": {"$gt": now()},
++        }, {"_id": 1}).to_list(len(recipients))
++        if not eligible:
++            return
++
++        async def apply(session):
++            # Serialize notification eligibility with member and consent edits.
++            result = await families().update_one({"_id": family["_id"], "revision": family["revision"]},
++                {"$inc": {"notice_serial": 1}}, session=session)
++            if not result.matched_count:
++                raise HTTPException(409, "Family preferences changed. Refresh the report.")
++            for row in eligible:
++                user_id = row["_id"]
++                notice_id = ObjectId(digest(f'{family["_id"]}:{month}:{percentage}:{user_id}')[:24])
++                await deliveries.update_one({"_id": notice_id}, {"$setOnInsert": {
++                    "user_id": user_id, "kind": "chand_family_budget", "title": "Family budget threshold reached",
++                    "body": "Open the Family Account report to review current spending.",
++                    "data": {"month": month, "threshold_percent": percentage}, "created_at": now(),
++                    "read": False, "channel": "in_app", "push_status": "not_configured",
++                }}, upsert=True, session=session)
++        try:
++            await transaction(apply)
++        except PyMongoError:
++            raise HTTPException(503, "Family notice could not be recorded. Refresh to retry.") from None
++
+     @router.post("/withdraw-sharing")
+     async def withdraw(user=Depends(current_user)):
+         family, member = await find_member(user)
+-        await update(family, member, {"members": [{**row, "sharing_since": None, "category_since": None} if row == member else row
++        await update(family, member, {"members": [{**row, "sharing_since": None, "category_since": None, "product_since": None} if row == member else row
+                                                  for row in family["members"]]}, "consent_withdrawn", member["id"])
+         return {"withdrawn": True}
+ 
+@@ -263,7 +338,10 @@
+         return {"saved": True}
+ 
+     @router.get("/reports/{month}")
+-    async def report(month: str, user=Depends(active_customer)):
++    async def report(month: str, category: str | None = None, product_id: str | None = None, user=Depends(active_customer)):
++        return await build_report(month, user, category, product_id, notify=True)
++
++    async def build_report(month, user, category=None, product_id=None, *, notify=False):
+         start, _ = month_bounds(month)
+         family, member = await find_member(user)
+         await rate_limit(user, "family_report", 12)
+@@ -271,27 +349,68 @@
+         previous_total = 0
+         previous_orders = 0
+         categories = {}
++        products = {}
++        past_products = {}
+         reports = []
+         for row in family["members"]:
+             if row["sharing_since"]:
+-                summary = await grocery_summary(row["user_id"], month, row["sharing_since"], category_since=row.get("category_since"))
+-                for category, value in summary.pop("category_paise", {}).items():
+-                    categories[category] = categories.get(category, 0) + value
++                summary = await grocery_summary(row["user_id"], month, row["sharing_since"], category_since=row.get("category_since"),
++                                                product_since=row.get("product_since"))
++                for category_key, value in summary.pop("category_paise", {}).items():
++                    categories[category_key] = categories.get(category_key, 0) + value
++                for item in summary.pop("products", []):
++                    key = (item["product_id"], item["category"])
++                    bucket = products.setdefault(key, {**item, "amount_paise": 0})
++                    bucket["amount_paise"] += item["amount_paise"]
+                 reports.append({"member": row["id"], **summary})
+-                historical = await grocery_summary(row["user_id"], previous, row["sharing_since"])
++                historical = await grocery_summary(row["user_id"], previous, row["sharing_since"],
++                    category_since=row.get("category_since"), product_since=row.get("product_since"))
++                for item in historical.get("products", []):
++                    key = (item["product_id"], item["category"])
++                    bucket = past_products.setdefault(key, {**item, "amount_paise": 0})
++                    bucket["amount_paise"] += item["amount_paise"]
+                 previous_total += historical["supported_spending_paise"]
+                 previous_orders += historical["included_orders"]
+         if not await families().find_one({"_id": family["_id"], "revision": family["revision"]}, {"_id": 1}):
+             raise HTTPException(409, "Family or consent changed while generating the report. Refresh.")
+         total = sum(row["supported_spending_paise"] for row in reports)
+         target = family["budgets"].get(month)
++        items = [{**(products[key] if key in products else {**past_products[key], "amount_paise": 0}),
++                  "previous_paise": (past_products.get(key) or {}).get("amount_paise")}
++                 for key in products.keys() | past_products.keys()
++                 if (not category or key[1] == category) and (not product_id or key[0] == product_id)]
++        items.sort(key=lambda row: (-row["amount_paise"], row["product_id"], row["category"]))
++        if len(items) > 500:
++            raise HTTPException(409, "Filter by category or product to view this report")
++        if notify:
++            await budget_notice(family, month, total, target)
+         return {"month": month, "generated_at": now(), "members": reports, "supported_spending_paise": total,
+                 "budget_paise": target, "remaining_paise": None if target is None else target - total,
+                 "scope": "confirmed_delivered_grocery_after_consent", "offline_shop_mode_paise": None,
+                 "supported_refunds_paise": sum(row["supported_refunds_paise"] for row in reports),
+                 "category_paise": categories, "unattributed_paise": total - sum(categories.values()),
++                "products": items, "product_unattributed_paise": total - sum(row["amount_paise"] for row in products.values()),
+                 "previous_month": {"month": previous, "supported_spending_paise": previous_total} if previous_orders else None,
+                 "over_budget": target is not None and total > target}
++
++    @router.get("/reports/{month}/export/{format_name}")
++    async def export_report(month: str, format_name: Literal["pdf", "xlsx"], category: str | None = None,
++                            product_id: str | None = None, user=Depends(active_customer)):
++        from asyncio import to_thread
++        from chand_family_documents import document
++
++        family, _ = await find_member(user)
++        snapshot = await build_report(month, user, category, product_id)
++        try:
++            content, media_type = await to_thread(document, snapshot, format_name)
++        except ImportError:
++            raise HTTPException(503, "Family report export dependencies are unavailable") from None
++        if not await families().find_one({"_id": family["_id"], "revision": family["revision"]}, {"_id": 1}):
++            raise HTTPException(409, "Family or consent changed during export. Try again.")
++        return Response(content, media_type=media_type, headers={
++            "Cache-Control": "private, no-store",
++            "Content-Disposition": f'attachment; filename="family-{month}.{format_name}"',
++        })
+ 
+     async def list_context(user, revision):
+         family, member = await find_member(user)
+--- a/backend/chand_premium.py
++++ b/backend/chand_premium.py
+@@ -55,7 +55,7 @@
+     return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+ 
+ 
+-def premium_router(database, current_user, now_utc, utc, upload_rate_limit, capture_evidence, cash_evidence, amount_to_paise, line_amount):
++def premium_router(database, current_user, now_utc, utc, upload_rate_limit, capture_evidence, cash_evidence, amount_to_paise, line_amount, family_transaction):
+     router = APIRouter(prefix="/chand/premium")
+ 
+     def settings():
+@@ -114,7 +114,7 @@
+         }, upsert=True)
+         return {"month": month, "amount_paise": body.amount_paise}
+ 
+-    async def grocery_summary(owner_id, month, since=None, *, category_since=None):
++    async def grocery_summary(owner_id, month, since=None, *, category_since=None, product_since=None):
+         start, end = month_bounds(month)
+         if since:
+             start = max(start, utc(since))
+@@ -127,6 +127,7 @@
+         excluded = 0
+         count = 0
+         category_paise = {}
++        products = {}
+         refunds = 0
+         for_index = 0
+         async for order in rows:
+@@ -164,12 +165,20 @@
+                     and not order.get("coupon_discount")):
+                 # Exact line contribution only. Never allocate cart-level adjustments or a refund by guesswork.
+                 categories = {}
++                product_lines = []
+                 try:
+                     for line in order.get("items") or []:
+                         category = line.get("category_id")
+                         if not isinstance(category, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", category):
+                             raise ValueError("Missing category snapshot")
+-                        categories[category] = categories.get(category, 0) + amount_to_paise(line_amount(line))
++                        value = amount_to_paise(line_amount(line))
++                        categories[category] = categories.get(category, 0) + value
++                        product_id = line.get("product_id", "")
++                        name = line.get("name", "")
++                        if (product_since and utc(entry_date) >= utc(product_since)
++                                and isinstance(product_id, str) and re.fullmatch(r"[0-9a-f]{24}", product_id)
++                                and isinstance(name, str) and name.strip()):
++                            product_lines.append((product_id, category, name.strip()[:100], value))
+                 except (ValueError, KeyError, TypeError, OverflowError):
+                     continue
+                 try:
+@@ -180,9 +189,15 @@
+                 if sum(categories.values()) + delivery_paise == net:
+                     for category, value in categories.items():
+                         category_paise[category] = category_paise.get(category, 0) + value
++                    for product_id, category, name, value in product_lines:
++                        row = products.setdefault((product_id, category), {"product_id": product_id,
++                            "category": category, "name": name, "amount_paise": 0})
++                        row["amount_paise"] += value
+         summary = {"supported_spending_paise": spending, "included_orders": count, "excluded_review_orders": excluded}
+         if category_since:
+             summary["category_paise"] = category_paise
++        if product_since:
++            summary["products"] = list(products.values())
+         if since is not None:
+             summary["supported_refunds_paise"] = refunds
+         return summary
+@@ -261,5 +276,5 @@
+ 
+     from chand_family import family_router
+ 
+-    router.include_router(family_router(database, active_customer, current_user, now_utc, utc, grocery_summary, month_bounds, upload_rate_limit))
++    router.include_router(family_router(database, active_customer, current_user, now_utc, utc, grocery_summary, month_bounds, upload_rate_limit, family_transaction))
+     return router
+--- /dev/null
++++ b/backend/chand_family_documents.py
+@@ -0,0 +1,73 @@
++"""In-memory, scoped rendering for already-authorized Family Account reports."""
++from io import BytesIO
++
++
++def invitation_png(code):
++    import qrcode
++
++    stream = BytesIO()
++    qrcode.make(code, box_size=4, border=4).save(stream, format="PNG")
++    return stream.getvalue()
++
++
++def report_rows(report):
++    yield ("Scope", "Delivered Grocery with confirmed COD or linked payment; Offline Shop Mode unavailable", "")
++    yield ("Period", report["month"], "")
++    yield ("Total", "Supported spending", report["supported_spending_paise"])
++    yield ("Refunds", "Confirmed refunds", report["supported_refunds_paise"])
++    yield ("Budget", "Target", report["budget_paise"])
++    yield ("Budget", "Remaining", report["remaining_paise"])
++    yield ("Category", "Unallocated", report["unattributed_paise"])
++    yield ("Product", "Unallocated", report["product_unattributed_paise"])
++    if report["previous_month"]:
++        yield ("Previous month", report["previous_month"]["month"], report["previous_month"]["supported_spending_paise"])
++    for member in report["members"]:
++        yield ("Member", member["member"][:6], member["supported_spending_paise"])
++    for code, amount in sorted(report["category_paise"].items()):
++        yield ("Category", code, amount)
++    for product in report["products"]:
++        label = f'{product["name"]} ({product["category"]})'
++        yield ("Product", label, product["amount_paise"])
++        if product["previous_paise"] is not None:
++            yield ("Prior product", label, product["previous_paise"])
++
++
++def document(report, format_name):
++    stream = BytesIO()
++    rows = list(report_rows(report))
++    if format_name == "xlsx":
++        from openpyxl import Workbook
++
++        book = Workbook()
++        sheet = book.active
++        sheet.title = "Family spending"
++        sheet.append(["Section", "Description", "Amount (paise)"])
++        for row in rows:
++            sheet.append(row)
++            # User/catalogue text is data, never an executable spreadsheet formula.
++            for cell in sheet[sheet.max_row][:2]:
++                cell.data_type = "s"
++        book.save(stream)
++        return stream.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
++
++    from reportlab.lib import colors
++    from reportlab.lib.styles import getSampleStyleSheet
++    from reportlab.platypus import Paragraph, SimpleDocTemplate, Table, TableStyle
++    from xml.sax.saxutils import escape
++
++    styles = getSampleStyleSheet()
++    # Bundled PDF standard fonts do not reliably render Indic glyphs. The XLSX keeps full Unicode.
++    def label(value):
++        text = str(value).encode("latin-1", "replace").decode("latin-1")
++        if text != str(value):
++            text = "See Excel for original label"
++        return Paragraph(escape(text), styles["BodyText"])
++
++    table = Table([["Section", "Description", "Amount (INR)"]] + [
++        [label(section), label(detail), f"{amount / 100:.2f}" if isinstance(amount, int) else ""]
++        for section, detail, amount in rows
++    ], colWidths=[92, 305, 95], repeatRows=1)
++    table.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E5F8E8")),
++                              ("VALIGN", (0, 0), (-1, -1), "TOP")]))
++    SimpleDocTemplate(stream).build([Paragraph("COME-IN Family spending", styles["Title"]), table])
++    return stream.getvalue(), "application/pdf"
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -12421,7 +12421,8 @@
+ from chand_premium import premium_router
+ 
+ api.include_router(premium_router(lambda: db, get_current_user, now_utc, utc, _chand_upload_rate_limit,
+-                                  _replacement_capture_evidence, _verified_coupon_cod_collection, amount_to_paise, _line_amount))
++                                  _replacement_capture_evidence, _verified_coupon_cod_collection, amount_to_paise, _line_amount,
++                                  lambda fn: run_transaction(client, fn)))
+ app.include_router(api)
+ 
+ 
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -26,3 +26,5 @@
+ jq>=1.6.0
+ typer>=0.9.0
+ emergentintegrations==0.2.2
++
++-r requirements-family-reports.txt
+--- /dev/null
++++ b/backend/requirements-family-reports.txt
+@@ -0,0 +1,4 @@
++# Optional Family invitation and report rendering dependencies.
++qrcode[pil]==8.2
++reportlab==4.5.0
++openpyxl==3.1.5
+--- a/frontend/src/components/ChandFamily.tsx
++++ b/frontend/src/components/ChandFamily.tsx
+@@ -1,5 +1,6 @@
++import { Image } from "expo-image";
+ import { useState } from "react";
+-import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
++import { ActivityIndicator, Platform, Pressable, Text, TextInput, View } from "react-native";
+ 
+ import { api } from "@/src/lib/api";
+ import { makeStyles } from "@/src/theme";
+@@ -7,7 +8,7 @@
+ type Item = { id: string; label: string; quantity: number; added_by: string; modified_by: string };
+ type Family = {
+   name: string; member_limit: number; revision: number; me: string; is_admin: boolean;
+-  sharing_terms: string; sharing_since: string | null; category_sharing: boolean; use_shared_list: boolean; shared_list_enabled: boolean;
++  sharing_terms: string; sharing_since: string | null; category_sharing: boolean; product_sharing: boolean; budget_alerts: boolean; threshold_percent: number | null; use_shared_list: boolean; shared_list_enabled: boolean;
+   members: { id: string; role: string }[];
+   invitations: { id: string; expires_at: string }[];
+   items: Item[] | null;
+@@ -16,7 +17,8 @@
+   month: string; generated_at: string; supported_spending_paise: number; budget_paise: number | null;
+   remaining_paise: number | null; supported_refunds_paise: number; category_paise: Record<string, number>;
+   unattributed_paise: number; previous_month: { month: string; supported_spending_paise: number } | null;
+-  over_budget: boolean;
++  over_budget: boolean; product_unattributed_paise: number;
++  products: { product_id: string; name: string; category: string; amount_paise: number; previous_paise: number | null }[];
+   members: { member: string; supported_spending_paise: number; included_orders: number; excluded_review_orders: number }[];
+ };
+ const base = "/chand/premium/family";
+@@ -31,6 +33,25 @@
+   const [email, setEmail] = useState("");
+   const [code, setCode] = useState("");
+   const [created, setCreated] = useState("");
++  const [qr, setQr] = useState<string | null>(null);
++  const [categoryFilter, setCategoryFilter] = useState("");
++  const [productFilter, setProductFilter] = useState("");
++  const [thresholdDraft, setThresholdDraft] = useState("");
++  const filterQuery = () => {
++    const params = new URLSearchParams();
++    if (categoryFilter.trim()) params.set("category", categoryFilter.trim());
++    if (productFilter.trim()) params.set("product_id", productFilter.trim());
++    return params.size ? `?${params.toString()}` : "";
++  };
++  const download = async (format: "pdf" | "xlsx") => {
++    const blob = await api.downloadFamilyReport(month, format, filterQuery());
++    const url = URL.createObjectURL(blob);
++    const link = document.createElement("a");
++    link.href = url;
++    link.download = `family-${month}.${format}`;
++    link.click();
++    setTimeout(() => URL.revokeObjectURL(url), 1000);
++  };
+   const [preview, setPreview] = useState<{ name: string; expires_at: string; sharing_terms: string; sharing_terms_version: number }>();
+   const [month, setMonth] = useState(() => {
+     const parts = new Intl.DateTimeFormat("en", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit" }).formatToParts(new Date());
+@@ -110,6 +131,13 @@
+         {button(family.category_sharing ? "Withdraw category sharing" : "Share future category totals", () => void run(
+           () => api.put(`${base}/category-consent`, { enabled: !family.category_sharing }), "Category preference saved."))}
+       </>}
++      {family.category_sharing && <>
++        <Text style={styles.text}>Optional: share product names and reconciled monthly totals from future purchases.</Text>
++        {button(family.product_sharing ? "Withdraw product sharing" : "Share future product totals", () => void run(
++          () => api.put(`${base}/product-consent`, { enabled: !family.product_sharing }), "Product preference saved."))}
++      </>}
++      {button(family.budget_alerts ? "Disable my budget notices" : "Enable my budget notices", () => void run(
++        () => api.put(`${base}/budget-alert-preference`, { enabled: !family.budget_alerts }), "Notice preference saved."))}
+       {button(family.use_shared_list ? "Disable my shared list access" : "Enable my shared list access", () => void run(
+         () => api.put(`${base}/preferences`, { share_totals: Boolean(family.sharing_since), use_shared_list: !family.use_shared_list }),
+         "List preference saved."))}
+@@ -124,14 +152,17 @@
+         <TextInput accessibilityLabel="Invitee account email" style={styles.input} value={email}
+           onChangeText={setEmail} autoCapitalize="none" keyboardType="email-address" />
+         {button("Create invitation", () => void run(async () => {
+-          const invitation = await api.post<{ code: string }>(`${base}/invitations`, { email: email.trim() });
++          const invitation = await api.post<{ code: string; qr_png: string | null }>(`${base}/invitations`, { email: email.trim() });
+           setCreated(invitation.code);
++          setQr(invitation.qr_png);
+         }, "Invitation created. Share the code only with the intended person."), !email.trim())}
+         {created ? <Text selectable style={styles.text} testID="family-invitation-code">{created}</Text> : null}
++        {qr ? <Image source={{ uri: `data:image/png;base64,${qr}` }} style={{ width: 160, height: 160 }}
++          accessibilityLabel="Private invitation QR" contentFit="contain" /> : null}
+         {family.invitations.map((invite) => <View style={styles.row} key={invite.id}>
+           <Text style={styles.text}>Expires {new Date(invite.expires_at).toLocaleString()}</Text>
+           {button("Revoke invitation", () => void run(async () => {
+-            await api.del(`${base}/invitations/${invite.id}`); setCreated("");
++            await api.del(`${base}/invitations/${invite.id}`); setCreated(""); setQr(null);
+           }, "Invitation revoked."))}
+         </View>)}
+         {button(family.shared_list_enabled ? "Disable family list" : "Enable family list", () => void run(
+@@ -141,10 +172,24 @@
+       <Text style={styles.text}>Supported Grocery only. Offline Shop Mode totals are unavailable.</Text>
+       <TextInput style={styles.input} accessibilityLabel="Family report month" value={month} maxLength={7}
+         onChangeText={(text) => { setMonth(text); setReport(undefined); }} />
++      <TextInput style={styles.input} accessibilityLabel="Category filter" value={categoryFilter} maxLength={80}
++        onChangeText={(text) => { setCategoryFilter(text); setReport(undefined); }} />
++      <TextInput style={styles.input} accessibilityLabel="Product reference filter" value={productFilter} maxLength={24}
++        onChangeText={(text) => { setProductFilter(text); setReport(undefined); }} />
+       {button("View family spending", () => void run(async () => {
+-        setReport(await api.get<Report>(`${base}/reports/${encodeURIComponent(month)}`));
++        setReport(await api.get<Report>(`${base}/reports/${encodeURIComponent(month)}${filterQuery()}`));
+       }, undefined, false))}
++      {Platform.OS === "web" && <View style={styles.row}>
++        {button("Download PDF", () => void run(() => download("pdf"), "PDF downloaded.", false))}
++        {button("Download Excel", () => void run(() => download("xlsx"), "Excel downloaded.", false))}
++      </View>}
+       {family.is_admin && <>
++        <Text style={styles.text}>Budget notice threshold: {family.threshold_percent ? `${family.threshold_percent}%` : "Not set"}</Text>
++        <TextInput style={styles.input} accessibilityLabel="Budget notice threshold percentage" keyboardType="number-pad"
++          value={thresholdDraft} onChangeText={setThresholdDraft} maxLength={3} />
++        {button("Save budget notice threshold", () => void run(() => api.put(`${base}/budget-alert-threshold`,
++          { percent: Number(thresholdDraft) }), "Budget threshold saved."), !/^\d{1,3}$/.test(thresholdDraft) ||
++          Number(thresholdDraft) < 1 || Number(thresholdDraft) > 100)}
+         <TextInput style={styles.input} accessibilityLabel="Family budget in rupees" keyboardType="decimal-pad"
+           value={budget} onChangeText={setBudget} />
+         {button("Save family budget", () => void run(() => api.put(`${base}/budgets/${encodeURIComponent(month)}`,
+@@ -158,6 +203,11 @@
+         <Text style={styles.text}>Included refunds {rupees(report.supported_refunds_paise)}</Text>
+         {Object.entries(report.category_paise).map(([category, amount]) =>
+           <Text style={styles.text} key={category}>{category} · {rupees(amount)}</Text>)}
++        {report.products.map((product) => <Text style={styles.text} key={`${product.product_id}:${product.category}`}>
++          {product.name} · {product.category} · {rupees(product.amount_paise)}
++          {product.previous_paise !== null ? ` · Previous ${rupees(product.previous_paise)}` : ""} · Reference {product.product_id}
++        </Text>)}
++        <Text style={styles.text}>Without product allocation {rupees(report.product_unattributed_paise)}</Text>
+         {report.unattributed_paise > 0 && <Text style={styles.text}>Without category allocation {rupees(report.unattributed_paise)}</Text>}
+         {report.previous_month && <Text style={styles.text}>{report.previous_month.month} supported spending {rupees(report.previous_month.supported_spending_paise)}</Text>}
+         {report.over_budget && <Text style={styles.text}>Supported spending is over the family budget.</Text>}
+@@ -185,7 +235,7 @@
+       </>}
+       {!exitPending ? button(family.is_admin ? "Close my family" : "Leave family", () => setExitPending(true)) : <>
+         {button("Confirm leaving", () => void run(async () => {
+-          await api.del(`${base}/membership`); setExitPending(false); setCreated("");
++          await api.del(`${base}/membership`); setExitPending(false); setCreated(""); setQr(null);
+         }, "Left family. Your personal account is unchanged."))}
+         {button("Keep membership", () => setExitPending(false))}
+       </>}
+--- a/frontend/src/lib/api.ts
++++ b/frontend/src/lib/api.ts
+@@ -132,6 +132,15 @@
+     if (!res.ok) throw { status: res.status, message: toMessage(payload?.detail ?? payload), detail: payload?.detail } as ApiError;
+     return payload;
+   },
++  async downloadFamilyReport(month: string, format: "pdf" | "xlsx", filters: string): Promise<Blob> {
++    const path = `/chand/premium/family/reports/${encodeURIComponent(month)}/export/${format}`;
++    const res = await fetch(`${API_URL}${path}${filters}`, { headers: await withAuthHeaders() });
++    if (!res.ok) {
++      const details = await res.json().catch(() => null);
++      throw { status: res.status, message: toMessage(details?.detail ?? details) } as ApiError;
++    }
++    return res.blob();
++  },
+   async downloadSettlementStatement(id: string): Promise<Blob> {
+     if (!API_BASE) throw { status: 0, message: "Backend URL is not configured." } as ApiError;
+     const res = await fetch(`${API_URL}/earnings/settlements/${encodeURIComponent(id)}/statement`, { headers: await withAuthHeaders() });
