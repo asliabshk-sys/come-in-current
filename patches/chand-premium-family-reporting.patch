@@ -1,0 +1,228 @@
+--- a/backend/chand_family.py
++++ b/backend/chand_family.py
+@@ -4,6 +4,7 @@
+ import secrets
+ from datetime import timedelta
+ from uuid import uuid4
++from zoneinfo import ZoneInfo
+ 
+ from fastapi import APIRouter, Depends, HTTPException
+ from pydantic import BaseModel, ConfigDict, EmailStr, Field, SecretStr, StringConstraints
+@@ -35,6 +36,10 @@
+ class Preferences(StrictInput):
+     share_totals: bool
+     use_shared_list: bool
++
++
++class CategoryConsent(StrictInput):
++    enabled: bool
+ 
+ 
+ class SharedSettings(StrictInput):
+@@ -90,7 +95,7 @@
+         return {"name": family["name"], "status": family["status"], "created_at": family["created_at"],
+                 "member_limit": family["member_limit"], "revision": family["revision"], "me": member["id"],
+                 "is_admin": member["role"] == "admin", "use_shared_list": member["use_shared_list"],
+-                "sharing_since": member["sharing_since"], "sharing_terms": terms,
++                "sharing_since": member["sharing_since"], "category_sharing": bool(member.get("category_since")), "sharing_terms": terms,
+                 "members": [{key: row[key] for key in ("id", "role", "joined_at")} for row in family["members"]],
+                 "shared_list_enabled": family["shared_list_enabled"],
+                 "items": family["items"] if can_list else None,
+@@ -202,15 +207,26 @@
+     async def preferences(body: Preferences, user=Depends(active_customer)):
+         family, member = await find_member(user)
+         updated = {**member, "sharing_since": (member["sharing_since"] or now()) if body.share_totals else None,
++                   "category_since": member.get("category_since") if body.share_totals else None,
+                    "use_shared_list": body.use_shared_list}
+         await update(family, member, {"members": [updated if row == member else row for row in family["members"]]},
+                      "preferences_changed", member["id"])
+         return {"saved": True}
+ 
++    @router.put("/category-consent")
++    async def category_consent(body: CategoryConsent, user=Depends(active_customer)):
++        family, member = await find_member(user)
++        if body.enabled and not member["sharing_since"]:
++            raise HTTPException(409, "Enable monthly totals sharing first")
++        changed = {**member, "category_since": (member.get("category_since") or now()) if body.enabled else None}
++        await update(family, member, {"members": [changed if row == member else row for row in family["members"]]},
++                     "category_consent_changed", member["id"])
++        return {"saved": True}
++
+     @router.post("/withdraw-sharing")
+     async def withdraw(user=Depends(current_user)):
+         family, member = await find_member(user)
+-        await update(family, member, {"members": [{**row, "sharing_since": None} if row == member else row
++        await update(family, member, {"members": [{**row, "sharing_since": None, "category_since": None} if row == member else row
+                                                  for row in family["members"]]}, "consent_withdrawn", member["id"])
+         return {"withdrawn": True}
+ 
+@@ -248,21 +264,34 @@
+ 
+     @router.get("/reports/{month}")
+     async def report(month: str, user=Depends(active_customer)):
+-        month_bounds(month)
++        start, _ = month_bounds(month)
+         family, member = await find_member(user)
+         await rate_limit(user, "family_report", 12)
++        previous = (start.astimezone(ZoneInfo("Asia/Kolkata")) - timedelta(days=1)).strftime("%Y-%m")
++        previous_total = 0
++        previous_orders = 0
++        categories = {}
+         reports = []
+         for row in family["members"]:
+             if row["sharing_since"]:
+-                summary = await grocery_summary(row["user_id"], month, row["sharing_since"])
++                summary = await grocery_summary(row["user_id"], month, row["sharing_since"], category_since=row.get("category_since"))
++                for category, value in summary.pop("category_paise", {}).items():
++                    categories[category] = categories.get(category, 0) + value
+                 reports.append({"member": row["id"], **summary})
++                historical = await grocery_summary(row["user_id"], previous, row["sharing_since"])
++                previous_total += historical["supported_spending_paise"]
++                previous_orders += historical["included_orders"]
+         if not await families().find_one({"_id": family["_id"], "revision": family["revision"]}, {"_id": 1}):
+             raise HTTPException(409, "Family or consent changed while generating the report. Refresh.")
+         total = sum(row["supported_spending_paise"] for row in reports)
+         target = family["budgets"].get(month)
+         return {"month": month, "generated_at": now(), "members": reports, "supported_spending_paise": total,
+                 "budget_paise": target, "remaining_paise": None if target is None else target - total,
+-                "scope": "confirmed_delivered_grocery_after_consent", "offline_shop_mode_paise": None}
++                "scope": "confirmed_delivered_grocery_after_consent", "offline_shop_mode_paise": None,
++                "supported_refunds_paise": sum(row["supported_refunds_paise"] for row in reports),
++                "category_paise": categories, "unattributed_paise": total - sum(categories.values()),
++                "previous_month": {"month": previous, "supported_spending_paise": previous_total} if previous_orders else None,
++                "over_budget": target is not None and total > target}
+ 
+     async def list_context(user, revision):
+         family, member = await find_member(user)
+--- a/backend/chand_premium.py
++++ b/backend/chand_premium.py
+@@ -55,7 +55,7 @@
+     return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+ 
+ 
+-def premium_router(database, current_user, now_utc, utc, upload_rate_limit, capture_evidence, cash_evidence, amount_to_paise):
++def premium_router(database, current_user, now_utc, utc, upload_rate_limit, capture_evidence, cash_evidence, amount_to_paise, line_amount):
+     router = APIRouter(prefix="/chand/premium")
+ 
+     def settings():
+@@ -114,7 +114,7 @@
+         }, upsert=True)
+         return {"month": month, "amount_paise": body.amount_paise}
+ 
+-    async def grocery_summary(owner_id, month, since=None):
++    async def grocery_summary(owner_id, month, since=None, *, category_since=None):
+         start, end = month_bounds(month)
+         if since:
+             start = max(start, utc(since))
+@@ -126,11 +126,14 @@
+         spending = 0
+         excluded = 0
+         count = 0
++        category_paise = {}
++        refunds = 0
+         for_index = 0
+         async for order in rows:
+             for_index += 1
+             if for_index > 500:
+                 raise HTTPException(409, "This month needs a paginated accounting review")
++            refunded = 0
+             if order["payment_method"] == "cod":
+                 if order.get("refund_status") not in (None, "", "not_refunded") or not await cash_evidence(order, "grocery"):
+                     excluded += 1
+@@ -151,9 +154,38 @@
+                     excluded += 1
+                     continue
+                 net = evidence["remaining_paise"]
++                refunded = evidence["refunded_paise"]
+             spending += net
+             count += 1
+-        return {"supported_spending_paise": spending, "included_orders": count, "excluded_review_orders": excluded}
++            refunds += refunded
++            entry_date = order.get("cash_collection_confirmed_at") if order["payment_method"] == "cod" else order.get("paid_at")
++            if (category_since and entry_date and utc(entry_date) >= utc(category_since) and not refunded
++                    and not order.get("coupon_redemption") and not order.get("reward_discount")
++                    and not order.get("coupon_discount")):
++                # Exact line contribution only. Never allocate cart-level adjustments or a refund by guesswork.
++                categories = {}
++                try:
++                    for line in order.get("items") or []:
++                        category = line.get("category_id")
++                        if not isinstance(category, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", category):
++                            raise ValueError("Missing category snapshot")
++                        categories[category] = categories.get(category, 0) + amount_to_paise(line_amount(line))
++                except (ValueError, KeyError, TypeError, OverflowError):
++                    continue
++                try:
++                    delivery = order.get("delivery_fee") or 0
++                    delivery_paise = amount_to_paise(delivery) if delivery else 0
++                except (ValueError, TypeError):
++                    continue
++                if sum(categories.values()) + delivery_paise == net:
++                    for category, value in categories.items():
++                        category_paise[category] = category_paise.get(category, 0) + value
++        summary = {"supported_spending_paise": spending, "included_orders": count, "excluded_review_orders": excluded}
++        if category_since:
++            summary["category_paise"] = category_paise
++        if since is not None:
++            summary["supported_refunds_paise"] = refunds
++        return summary
+ 
+     @router.get("/budgets/{month}")
+     async def read_budget(month: str, user=Depends(active_customer)):
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -12421,7 +12421,7 @@
+ from chand_premium import premium_router
+ 
+ api.include_router(premium_router(lambda: db, get_current_user, now_utc, utc, _chand_upload_rate_limit,
+-                                  _replacement_capture_evidence, _verified_coupon_cod_collection, amount_to_paise))
++                                  _replacement_capture_evidence, _verified_coupon_cod_collection, amount_to_paise, _line_amount))
+ app.include_router(api)
+ 
+ 
+--- a/frontend/src/components/ChandFamily.tsx
++++ b/frontend/src/components/ChandFamily.tsx
+@@ -7,14 +7,16 @@
+ type Item = { id: string; label: string; quantity: number; added_by: string; modified_by: string };
+ type Family = {
+   name: string; member_limit: number; revision: number; me: string; is_admin: boolean;
+-  sharing_terms: string; sharing_since: string | null; use_shared_list: boolean; shared_list_enabled: boolean;
++  sharing_terms: string; sharing_since: string | null; category_sharing: boolean; use_shared_list: boolean; shared_list_enabled: boolean;
+   members: { id: string; role: string }[];
+   invitations: { id: string; expires_at: string }[];
+   items: Item[] | null;
+ };
+ type Report = {
+   month: string; generated_at: string; supported_spending_paise: number; budget_paise: number | null;
+-  remaining_paise: number | null;
++  remaining_paise: number | null; supported_refunds_paise: number; category_paise: Record<string, number>;
++  unattributed_paise: number; previous_month: { month: string; supported_spending_paise: number } | null;
++  over_budget: boolean;
+   members: { member: string; supported_spending_paise: number; included_orders: number; excluded_review_orders: number }[];
+ };
+ const base = "/chand/premium/family";
+@@ -103,6 +105,11 @@
+         () => family.sharing_since ? api.post(`${base}/withdraw-sharing`, {}) :
+           api.put(`${base}/preferences`, { share_totals: true, use_shared_list: family.use_shared_list }),
+         "Sharing preference saved."))}
++      {family.sharing_since && <>
++        <Text style={styles.text}>Optional: share category totals from future purchases. Product names and order details stay private.</Text>
++        {button(family.category_sharing ? "Withdraw category sharing" : "Share future category totals", () => void run(
++          () => api.put(`${base}/category-consent`, { enabled: !family.category_sharing }), "Category preference saved."))}
++      </>}
+       {button(family.use_shared_list ? "Disable my shared list access" : "Enable my shared list access", () => void run(
+         () => api.put(`${base}/preferences`, { share_totals: Boolean(family.sharing_since), use_shared_list: !family.use_shared_list }),
+         "List preference saved."))}
+@@ -148,6 +155,12 @@
+         <Text style={styles.text}>{report.month} · {new Date(report.generated_at).toLocaleString()}</Text>
+         {!report.members.length && <Text style={styles.text}>No members are sharing totals.</Text>}
+         {report.members.map((row) => <Text style={styles.text} key={row.member}>{memberName(row.member)} · {rupees(row.supported_spending_paise)} · {row.included_orders} included · {row.excluded_review_orders} needs review</Text>)}
++        <Text style={styles.text}>Included refunds {rupees(report.supported_refunds_paise)}</Text>
++        {Object.entries(report.category_paise).map(([category, amount]) =>
++          <Text style={styles.text} key={category}>{category} · {rupees(amount)}</Text>)}
++        {report.unattributed_paise > 0 && <Text style={styles.text}>Without category allocation {rupees(report.unattributed_paise)}</Text>}
++        {report.previous_month && <Text style={styles.text}>{report.previous_month.month} supported spending {rupees(report.previous_month.supported_spending_paise)}</Text>}
++        {report.over_budget && <Text style={styles.text}>Supported spending is over the family budget.</Text>}
+         {report.remaining_paise !== null && <Text style={styles.text}>Remaining for supported purchases {rupees(report.remaining_paise)}</Text>}
+       </>}
+       {family.items && <>
