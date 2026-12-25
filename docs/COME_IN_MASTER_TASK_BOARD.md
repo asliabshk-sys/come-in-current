@@ -126,3 +126,7 @@ Apply patches/chand-pending-assistant-regression-20261225.patch after Phase 2. F
 ## CHAND Phase 4 — 25 December 2026 IST
 
 Acceptance plans saved in evidence/chand-pending-completion-20261225/PHASE4_EXTERNAL_ACCEPTANCE.md: offline ledger, refund evidence, Android/iOS and Web, export, provider-neutral push registration/revocation, fail-closed retention design, transparent INR costing, branding, four-language AI/provider, billing/release. Documentation only; none of these external approvals/tests were executed. Production NOT READY; no provider chosen and no legal duration or commercial price finalized.
+
+## CHAND Phase 5 — final local checkpoint, 25 December 2026 IST
+
+Final report: evidence/chand-pending-completion-20261225/FINAL_STATUS.md; recovery order: RECOVERY.md in same evidence directory. Final fresh focused 77 PASS, widened offline 632 PASS/37 SKIP; full earlier attempt 8 collection errors; no actual DB replica-set/browser/native/hosted/real billing PASS. Application patches: chand-pending-local-safeguards-20261225.patch then chand-pending-assistant-regression-20261225.patch, exact replay/hash verified. Phase 4 parent 2495318944cf27ea469ecb4aaee1634390581b51; final checkpoint is this evidence commit on work. CHAND and Family PARTIALLY IMPLEMENTED, production NOT READY. Stop before owner/legal/provider/native/billing/irreversible gates; resume only with a disposable real DB/browser and the explicit acceptance plan.
