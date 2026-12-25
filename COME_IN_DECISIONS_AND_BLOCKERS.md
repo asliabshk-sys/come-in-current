@@ -1132,3 +1132,7 @@ Owner approved a reversible deletion-request stage and India/INR analysis on 3 D
 ## Chand Family Account remaining work — 3 December 2026 (Asia/Kolkata)
 
 No Offline Shop purchase ledger was found. Native devices, approved push, accessible official India tariffs and the counsel-approved retention and anonymization schedule remain open. [Acceptance report](evidence/chand-family-remaining-work-20261203/REPORT.md)
+
+## CHAND pending-work Phase 1 — 25 December 2026 IST
+
+Current starting source 7e675085360e9f90f74e65fd4845abde890be055 recovered and audited; no app source change. Original artwork is present; Family and CHAND remain PARTIALLY IMPLEMENTED; production NOT READY. Continue from the audit/recovery in evidence/chand-pending-completion-20261225/PHASE1_AUDIT.md and RECOVERY.md. Old tests are historical. Owner has authorized only safe local fixes, tests and work-branch checkpoints; native, live payment, external provider activation and legal/irreversible actions remain blocked.

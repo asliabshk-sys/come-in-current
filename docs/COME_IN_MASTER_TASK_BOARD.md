@@ -110,3 +110,7 @@ Family Account remains PARTIALLY IMPLEMENTED. Latest acceptance matrix resolves 
 ## Chand Family Account remaining work — 3 December 2026 (Asia/Kolkata)
 
 Family Account remains PARTIALLY IMPLEMENTED. Verified per-refund line attribution. Offline, native QR, push, final erasure and production-rate gates are recorded in the current report. [Acceptance report](../evidence/chand-family-remaining-work-20261203/REPORT.md)
+
+## CHAND pending-work Phase 1 — 25 December 2026 IST
+
+Current starting source 7e675085360e9f90f74e65fd4845abde890be055 recovered and audited; no app source change. Original artwork is present; Family and CHAND remain PARTIALLY IMPLEMENTED; production NOT READY. Continue from the audit/recovery in evidence/chand-pending-completion-20261225/PHASE1_AUDIT.md and RECOVERY.md. Old tests are historical. Owner has authorized only safe local fixes, tests and work-branch checkpoints; native, live payment, external provider activation and legal/irreversible actions remain blocked.
