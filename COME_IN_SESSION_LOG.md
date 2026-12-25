@@ -1074,3 +1074,7 @@ Apply patches/chand-pending-local-safeguards-20261225.patch LAST. Seven scoped f
 ## CHAND Phase 3 — 25 December 2026 IST
 
 Apply patches/chand-pending-assistant-regression-20261225.patch after Phase 2. Four actual assistant endpoint cases passed with mock DB/provider; hosted validation NOT RUN. Full backend attempt 628 passed, 37 skipped, 8 collection errors; explicitly restricted offline rerun 628 passed, 37 skipped. TypeScript, corrected scoped lint, Expo Web export passed; browser launch/download and replica-set start blocked. See evidence/chand-pending-completion-20261225/PHASE3_REGRESSION.md. Final regression includes four added tests; no production readiness claim.
+
+## CHAND Phase 4 — 25 December 2026 IST
+
+Acceptance plans saved in evidence/chand-pending-completion-20261225/PHASE4_EXTERNAL_ACCEPTANCE.md: offline ledger, refund evidence, Android/iOS and Web, export, provider-neutral push registration/revocation, fail-closed retention design, transparent INR costing, branding, four-language AI/provider, billing/release. Documentation only; none of these external approvals/tests were executed. Production NOT READY; no provider chosen and no legal duration or commercial price finalized.
