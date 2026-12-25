@@ -1070,3 +1070,7 @@ Current starting source 7e675085360e9f90f74e65fd4845abde890be055 recovered and a
 ## CHAND Phase 2 — safe local safeguards, 25 December 2026 IST
 
 Apply patches/chand-pending-local-safeguards-20261225.patch LAST. Seven scoped files changed; exact patch replay verified. Focused fresh regression 73 passed; deterministic shopping and party planner passed. API fixture uses mocked DB/transactions, not real Mongo. See evidence/chand-pending-completion-20261225/PHASE2_IMPLEMENTATION.md. Family and CHAND partial; production NOT READY. No native/hosted/real payment/legal approval. Continue remaining regression and external acceptance planning.
+
+## CHAND Phase 3 — 25 December 2026 IST
+
+Apply patches/chand-pending-assistant-regression-20261225.patch after Phase 2. Four actual assistant endpoint cases passed with mock DB/provider; hosted validation NOT RUN. Full backend attempt 628 passed, 37 skipped, 8 collection errors; explicitly restricted offline rerun 628 passed, 37 skipped. TypeScript, corrected scoped lint, Expo Web export passed; browser launch/download and replica-set start blocked. See evidence/chand-pending-completion-20261225/PHASE3_REGRESSION.md. Final regression includes four added tests; no production readiness claim.
