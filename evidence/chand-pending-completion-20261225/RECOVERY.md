@@ -10,3 +10,5 @@ chand-premium-family-reporting
 chand-premium-family-finalization
 chand-premium-family-release-readiness
 chand-family-refund-audit-reconciliation
+
+Finally apply patches/chand-pending-local-safeguards-20261225.patch. SHA-256: 71abb0391af9defe27089aed01f28cfd83fce7616bb46cc7a598b67fb510ab2e

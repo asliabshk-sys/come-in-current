@@ -1,0 +1,548 @@
+diff --git a/backend/chand_family.py b/backend/chand_family.py
+index 72087e4..8c4a9a3 100644
+--- a/backend/chand_family.py
++++ b/backend/chand_family.py
+@@ -270,7 +270,7 @@ def family_router(database, active_customer, current_user, now, utc, grocery_sum
+         return overview(family, member)
+ 
+     @router.post("/invitations", status_code=201)
+-    async def invite(body: Invitation, user=Depends(active_customer)):
++    async def invite(body: Invitation, response: Response, user=Depends(active_customer)):
+         family, member = await find_member(user, admin=True)
+         await rate_limit(user, "family_invite", 10)
+         if len(family["members"]) >= family["member_limit"]:
+@@ -303,6 +303,7 @@ def family_router(database, active_customer, current_user, now, utc, grocery_sum
+             qr = b64encode(invitation_png(code)).decode("ascii")
+         except ImportError:
+             qr = None
++        response.headers["Cache-Control"] = "private, no-store"
+         return {"id": invitation["id"], "code": code, "expires_at": expiry, "qr_png": qr}
+ 
+     async def lookup(code, user):
+@@ -316,9 +317,10 @@ def family_router(database, active_customer, current_user, now, utc, grocery_sum
+         return family, invite
+ 
+     @router.post("/invitation-preview")
+-    async def preview(body: InvitationCode, user=Depends(active_customer)):
++    async def preview(body: InvitationCode, response: Response, user=Depends(active_customer)):
+         await rate_limit(user, "family_invite_lookup", 15)
+         family, invite = await lookup(body.code, user)
++        response.headers["Cache-Control"] = "private, no-store"
+         return {"name": family["name"], "expires_at": invite["expires_at"],
+                 "sharing_terms": terms, "sharing_terms_version": 1}
+ 
+@@ -521,14 +523,18 @@ def family_router(database, active_customer, current_user, now, utc, grocery_sum
+         return {"saved": True}
+ 
+     @router.get("/reports/{month}")
+-    async def report(month: str, category: str | None = None, product_id: str | None = None, user=Depends(active_customer)):
+-        return await build_report(month, user, category, product_id, notify=True)
++    async def report(month: str, response: Response, category: str | None = None, product_id: str | None = None, user=Depends(active_customer)):
++        result = await build_report(month, user, category, product_id, notify=True)
++        response.headers["Cache-Control"] = "private, no-store"
++        return result
+ 
+     async def build_report(month, user, category=None, product_id=None, *, notify=False):
+         start, _ = month_bounds(month)
+         family, member = await find_member(user)
+         await rate_limit(user, "family_report", 12)
+-        previous = (start.astimezone(ZoneInfo("Asia/Kolkata")) - timedelta(days=1)).strftime("%Y-%m")
++        prior_date = start.astimezone(ZoneInfo("Asia/Kolkata")) - timedelta(days=1)
++        previous = f"{prior_date.year:04d}-{prior_date.month:02d}"
++        month_bounds(previous)  # Reject a period whose preceding month cannot be represented.
+         previous_total = 0
+         previous_orders = 0
+         categories = {}
+diff --git a/backend/chand_family_accounting.py b/backend/chand_family_accounting.py
+index e4d3900..13922c7 100644
+--- a/backend/chand_family_accounting.py
++++ b/backend/chand_family_accounting.py
+@@ -3,16 +3,24 @@ from datetime import datetime
+ 
+ 
+ async def reconciled_lines(database, order, net, refunded, evidence, amount_to_paise, line_amount):
+-    if order.get("reward_discount"):
++    # These adjustments have no authoritative line-level ledger here.
++    # Never infer an allocation merely because receipt arithmetic balances.
++    if any(order.get(key) for key in ("reward_discount", "loyalty_discount", "credits_applied")):
++        return None
++    if type(net) is not int or type(refunded) is not int or net < 0 or refunded < 0:
+         return None
+     items = order.get("items") or []
++    if not isinstance(items, list) or not items or any(not isinstance(line, dict) for line in items):
++        return None
+     try:
+         amounts = [amount_to_paise(line_amount(line)) for line in items]
+         delivery = amount_to_paise(order["delivery_fee"]) if order.get("delivery_fee") else 0
+         coupon = order.get("coupon_redemption")
+         if coupon:
++            if not isinstance(coupon, dict) or (order.get("coupon_code") and order["coupon_code"] != coupon.get("code")):
++                return None
+             amounts = await apply_coupon_records(database, order, amounts, coupon, refunded, evidence, amount_to_paise)
+-        elif refunded or order.get("coupon_discount"):
++        elif refunded or order.get("coupon_discount") or order.get("coupon_code"):
+             return None
+         if sum(amounts) + delivery == net:
+             return list(zip(items, amounts))
+@@ -30,6 +38,8 @@ async def apply_coupon_records(database, order, amounts, coupon, refunded, evide
+     discount = amount_to_paise(order["coupon_discount"])
+     if (not isinstance(discounts, dict) or not isinstance(bases, dict) or set(discounts) != set(bases)
+             or any(type(value) is not int or value < 0 for value in discounts.values())
++            or any(type(value) is not int or value <= 0 for value in bases.values())
++            or type(coupon["discount_paise"]) is not int
+             or sum(discounts.values()) != discount or coupon["discount_paise"] != discount):
+         raise ValueError("Coupon discounts are not fully allocated on the receipt")
+     for key, value in discounts.items():
+@@ -40,7 +50,13 @@ async def apply_coupon_records(database, order, amounts, coupon, refunded, evide
+     if not refunded:
+         return amounts
+ 
+-    completed = [row for row in evidence["refunds"] if row["status"] in {"processed", "refunded"}]
++    refund_rows = evidence["refunds"]
++    if not isinstance(refund_rows, list) or any(not isinstance(row, dict) for row in refund_rows):
++        raise ValueError("Malformed refund evidence")
++    completed = [row for row in refund_rows if row["status"] in {"processed", "refunded"}]
++    if any(not isinstance(row["id"], str) or not row["id"] or type(row["amount"]) is not int
++           or row["amount"] <= 0 for row in completed):
++        raise ValueError("Invalid settled refund amount or id")
+     settled = {row["id"]: row["amount"] for row in completed}
+     if not settled or len(completed) != len(settled) or len(settled) > 100 or sum(settled.values()) != refunded:
+         raise ValueError("Refund totals cannot be attributed")
+@@ -63,7 +79,10 @@ async def apply_coupon_records(database, order, amounts, coupon, refunded, evide
+     credits = {}
+     for event in allocations:
+         accepted = event["quantities"]
+-        if event["include_tax"] or not accepted or set(event["line_indexes"]) != set(accepted):
++        indexes = event["line_indexes"]
++        if (event["include_tax"] is not False or not isinstance(accepted, dict) or not accepted
++                or not isinstance(indexes, list) or len(indexes) != len(accepted)
++                or set(indexes) != set(accepted)):
+             raise ValueError("Unsupported tax or line allocation")
+         event_credit = 0
+         for key, units in accepted.items():
+@@ -74,6 +93,7 @@ async def apply_coupon_records(database, order, amounts, coupon, refunded, evide
+             prior = quantities.get(key, 0)
+             cumulative = prior + units
+             if (type(original_units) is not int or cumulative > original_units
++                    or type(order["items"][index]["qty"]) is not int
+                     or order["items"][index]["qty"] != original_units):
+                 raise ValueError("Refund quantity does not match the order snapshot")
+             # Match the restoration audit's cumulative rounding for this
+diff --git a/backend/chand_family_documents.py b/backend/chand_family_documents.py
+index 7187542..c92408d 100644
+--- a/backend/chand_family_documents.py
++++ b/backend/chand_family_documents.py
+@@ -3,6 +3,18 @@ from io import BytesIO
+ from pathlib import Path
+ 
+ 
++def report_text(value):
++    """Replace characters not legal in XML 1.0; preserve multilingual text."""
++    return "".join(char if (char in "\t\n\r" or 0x20 <= ord(char) <= 0xD7FF
++                           or 0xE000 <= ord(char) <= 0xFFFD or 0x10000 <= ord(char) <= 0x10FFFF)
++                   else "\ufffd" for char in value)
++
++
++def format_paise(amount):
++    whole, fraction = divmod(abs(amount), 100)
++    return f"{'-' if amount < 0 else ''}{whole}.{fraction:02d}"
++
++
+ def invitation_png(code):
+     import qrcode
+ 
+@@ -35,7 +47,7 @@ def report_rows(report):
+ 
+ def document(report, format_name):
+     stream = BytesIO()
+-    rows = list(report_rows(report))
++    rows = [(report_text(section), report_text(detail), amount) for section, detail, amount in report_rows(report)]
+     if format_name == "xlsx":
+         from openpyxl import Workbook
+ 
+@@ -65,7 +77,7 @@ def document(report, format_name):
+     pdf.add_page()
+     pdf.cell(text="COME-IN Family spending", new_x="LMARGIN", new_y="NEXT")
+     for section, detail, amount in rows:
+-        amount_inr = f"  |  INR {amount / 100:.2f}" if isinstance(amount, int) else ""
++        amount_inr = f"  |  INR {format_paise(amount)}" if isinstance(amount, int) else ""
+         pdf.multi_cell(w=0, h=6, text=f"{section}  |  {detail}{amount_inr}",
+                        new_x="LMARGIN", new_y="NEXT", wrapmode="CHAR")
+     return bytes(pdf.output()), "application/pdf"
+diff --git a/backend/chand_premium.py b/backend/chand_premium.py
+index 4bc1eec..bd909cf 100644
+--- a/backend/chand_premium.py
++++ b/backend/chand_premium.py
+@@ -51,9 +51,9 @@ def month_bounds(month):
+             raise ValueError("Noncanonical month")
+         start = datetime.strptime(month, "%Y-%m").replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+         end = start.replace(year=start.year + (start.month == 12), month=start.month % 12 + 1)
+-    except ValueError:
++        return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
++    except (ValueError, OverflowError):
+         raise HTTPException(422, "Supply a valid month as YYYY-MM") from None
+-    return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+ 
+ 
+ def premium_router(database, current_user, now_utc, utc, upload_rate_limit, capture_evidence, cash_evidence, amount_to_paise, line_amount, family_transaction, verify_password):
+diff --git a/backend/tests/test_chand_pending_safeguards.py b/backend/tests/test_chand_pending_safeguards.py
+new file mode 100644
+index 0000000..1d1c4a1
+--- /dev/null
++++ b/backend/tests/test_chand_pending_safeguards.py
+@@ -0,0 +1,239 @@
++"""Synthetic local tests; in-memory adapter is NOT MongoDB transaction validation."""
++import asyncio
++from copy import deepcopy
++from datetime import datetime, timedelta, timezone
++from io import BytesIO
++from types import SimpleNamespace
++
++import httpx
++import pytest
++from bson import ObjectId
++from fastapi import FastAPI, Header, HTTPException
++from PIL import Image
++
++from chand_family import bound_email, digest, family_router
++from chand_family_accounting import reconciled_lines
++from chand_family_documents import document, format_paise
++from chand_premium import month_bounds, premium_router
++from refund_rules import amount_to_paise
++
++
++@pytest.mark.parametrize("field,value", [
++    ("reward_discount", 1), ("loyalty_discount", 1), ("credits_applied", 1),
++    ("coupon_code", "UNPROVEN"), ("items", {"qty": 1}),
++])
++def test_unverified_adjustments_never_become_product_credit(field, value):
++    order = {"_id": "fixture", "items": [{"qty": 1, "line_total": 10}]}
++    order[field] = value
++    assert asyncio.run(reconciled_lines(None, order, 1000, 0, {}, amount_to_paise,
++                                      lambda line: line["line_total"])) is None
++
++
++@pytest.mark.parametrize("corrupt", ["boolean_amount", "zero_amount", "duplicate_indexes", "not_mapping",
++                                    "unknown_tax", "wrong_coupon", "boolean_basis", "non_list_refunds"])
++def test_malformed_coupon_refund_evidence_fails_closed(corrupt):
++    order = {"_id": "fixture", "coupon_code": "C", "coupon_discount": 1,
++             "items": [{"qty": 2, "line_total": 21}],
++             "coupon_redemption": {"redemption_id": "fixture", "code": "C", "state": "spent",
++                "item_discount_paise": {"0": 100}, "item_value_paise": {"0": 2100}, "discount_paise": 100,
++                "item_quantities": {"0": 2}, "partially_released_quantities": {"0": 1}}}
++    evidence = {"refunds": [{"id": "r", "status": "processed", "amount": 1000}]}
++    audit = {"refund_id": "r", "line_indexes": ["0"], "quantities": {"0": 1}, "include_tax": False}
++    class Audit:
++        def find(self, query):
++            assert query["coupon_code"] == "C"
++            return self
++        async def to_list(self, count):
++            return [audit]
++    db = SimpleNamespace(financial_audit=Audit())
++    async def result():
++        return await reconciled_lines(db, order, 1000, 1000, evidence, amount_to_paise,
++                                      lambda line: line["line_total"])
++    assert asyncio.run(result()) == [(order["items"][0], 1000)]
++    if corrupt == "boolean_amount": evidence["refunds"][0]["amount"] = True
++    elif corrupt == "zero_amount": evidence["refunds"][0]["amount"] = 0
++    elif corrupt == "duplicate_indexes": audit["line_indexes"].append("0")
++    elif corrupt == "not_mapping": audit["quantities"] = ["0"]
++    elif corrupt == "unknown_tax": audit["include_tax"] = None
++    elif corrupt == "wrong_coupon": order["coupon_code"] = "OTHER"
++    elif corrupt == "boolean_basis": order["coupon_redemption"]["item_value_paise"]["0"] = True
++    else: evidence["refunds"] = {"r": 1000}
++    assert asyncio.run(result()) is None
++
++
++@pytest.mark.parametrize("month", ["0001-01", "9999-12", "2026-13", "2026-1", "not-a-month"])
++def test_unrepresentable_months_become_client_error(month):
++    with pytest.raises(HTTPException) as caught:
++        month_bounds(month)
++    assert caught.value.status_code == 422
++
++
++def test_integer_currency_rendering_and_untrusted_text():
++    from openpyxl import load_workbook
++    from pypdf import PdfReader
++    assert format_paise(9007199254740999) == "90071992547409.99"
++    assert format_paise(-1) == "-0.01"
++    report = {"month": "2026-12", "supported_spending_paise": 12401, "supported_refunds_paise": 100,
++              "budget_paise": 12400, "remaining_paise": -1, "unattributed_paise": 0,
++              "product_unattributed_paise": 0, "previous_month": None, "members": [],
++              "category_paise": {}, "products": [{"name": "=1+1\x00 चावल ਪੰਜਾਬੀ", "category": "grains",
++                                                 "amount_paise": 12401, "previous_paise": None}]}
++    xlsx, _ = document(report, "xlsx")
++    sheet = load_workbook(BytesIO(xlsx)).active
++    label = next(row[1] for row in sheet.iter_rows() if row[0].value == "Product" and row[1].value.startswith("="))
++    assert label.data_type == "s" and "चावल ਪੰਜਾਬੀ" in label.value and "\x00" not in label.value
++    pdf, _ = document(report, "pdf")
++    text = " ".join(page.extract_text() for page in PdfReader(BytesIO(pdf)).pages)
++    assert "INR -0.01" in text and "INR 124.01" in text
++
++
++def test_qr_report_consent_and_cache_api_with_synthetic_adapter():
++    import zxingcpp
++    t = datetime(2026, 12, 25, tzinfo=timezone.utc)
++    owner, recipient, outsider = [str(ObjectId()) for _ in range(3)]
++    accounts = {uid: {"id": uid, "email": f"{name}@example.com", "role": "customer"}
++                for uid, name in [(owner, "owner"), (recipient, "recipient"), (outsider, "outsider")]}
++    member = {"id": "member", "user_id": owner, "role": "admin", "sharing_since": t - timedelta(days=60),
++              "category_since": t - timedelta(days=60), "product_since": t - timedelta(days=60)}
++    family = {"_id": ObjectId(), "name": "Synthetic Family", "status": "active", "members": [member],
++              "invitations": [], "revision": 0, "member_limit": 6, "budgets": {}}
++    class Families:
++        async def find_one(self, query, *args, **kwargs):
++            if "members.user_id" in query and query["members.user_id"] not in [x["user_id"] for x in family["members"]]: return None
++            if "invitations.digest" in query and not any(x["digest"] == query["invitations.digest"] for x in family["invitations"]): return None
++            if "revision" in query and query["revision"] != family["revision"]: return None
++            return deepcopy(family)
++        async def update_one(self, query, update, **kwargs):
++            if query["revision"] != family["revision"]: return SimpleNamespace(modified_count=0)
++            family.update(deepcopy(update.get("$set", {})))
++            family["revision"] += update.get("$inc", {}).get("revision", 0)
++            return SimpleNamespace(modified_count=1)
++    class Users:
++        async def find_one(self, query, *args, **kwargs):
++            return next(({"_id": ObjectId(uid)} for uid, v in accounts.items() if v["email"] == query.get("email")), None)
++        async def find_one_and_update(self, query, update, **kwargs):
++            return {"_id": query["_id"]} if str(query["_id"]) in accounts else None
++    db = SimpleNamespace(chand_premium_families=Families(), users=Users())
++    async def user(x_fixture_user: str = Header()):
++        return accounts[x_fixture_user]
++    async def summary(uid, month, since, *, category_since=None, product_since=None):
++        amount = 12345 if month == "2026-12" else 6789
++        return {"supported_spending_paise": amount, "supported_refunds_paise": 0, "included_orders": 1,
++                "category_paise": {"grains": amount} if category_since else {},
++                "products": [{"product_id": "rice", "name": "ਚੌਲ", "category": "grains", "amount_paise": amount}] if product_since else []}
++    async def rate(*args): pass
++    async def tx(apply): await apply(None)
++    app = FastAPI()
++    app.include_router(family_router(lambda: db, user, user, lambda: t, lambda x: x,
++                                     summary, month_bounds, rate, tx))
++    async def check():
++        from base64 import b64decode
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
++            def h(uid): return {"X-Fixture-User": uid}
++            r = await c.post("/family/invitations", json={"email": accounts[recipient]["email"]}, headers=h(owner))
++            assert r.status_code == 201, r.text
++            assert r.headers["cache-control"] == "private, no-store"
++            code = r.json()["code"]
++            qr = zxingcpp.read_barcode(Image.open(BytesIO(b64decode(r.json()["qr_png"]))))
++            assert qr.text == code
++            assert family["invitations"][0]["digest"] == digest(code)
++            assert "code" not in family["invitations"][0]
++            assert family["invitations"][0]["target"] == bound_email(digest(code), accounts[recipient]["email"])
++            for uid, expected in [(outsider, 404), (recipient, 200)]:
++                preview = await c.post("/family/invitation-preview", json={"code": code}, headers=h(uid))
++                assert preview.status_code == expected
++                if expected == 200: assert preview.headers["cache-control"] == "private, no-store"
++            family["invitations"][0]["expires_at"] = t
++            assert (await c.post("/family/invitation-preview", json={"code": code}, headers=h(recipient))).status_code == 404
++            fresh = await c.post("/family/invitations", json={"email": accounts[recipient]["email"]}, headers=h(owner))
++            assert fresh.status_code == 201
++            assert (await c.delete("/family/invitations/" + fresh.json()["id"], headers=h(owner))).status_code == 200
++            assert (await c.post("/family/invitation-preview", json={"code": fresh.json()["code"]}, headers=h(recipient))).status_code == 404
++            fresh = await c.post("/family/invitations", json={"email": accounts[recipient]["email"]}, headers=h(owner))
++            join_body = {"code": fresh.json()["code"], "share_totals": False, "sharing_terms_version": 1}
++            assert (await c.post("/family/join", json=join_body, headers=h(recipient))).status_code == 200
++            assert (await c.post("/family/join", json=join_body, headers=h(recipient))).status_code == 404
++            r = await c.get("/family/reports/2026-12", headers=h(owner))
++            assert r.status_code == 200 and r.headers["cache-control"] == "private, no-store"
++            assert r.json()["products"][0]["previous_paise"] == 6789
++            assert r.json()["offline_shop_mode_paise"] is None
++            assert (await c.get("/family/reports/2026-12", headers=h(outsider))).status_code == 404
++            assert (await c.put("/family/product-consent", json={"enabled": False}, headers=h(owner))).status_code == 200
++            r = await c.get("/family/reports/2026-12", headers=h(owner))
++            assert r.json()["products"] == [] and r.json()["product_unattributed_paise"] == 12345
++            export = await c.get("/family/reports/2026-12/export/xlsx", headers=h(owner))
++            assert export.status_code == 200 and export.headers["cache-control"] == "private, no-store"
++            assert (await c.get("/family/reports/0001-01", headers=h(owner))).status_code == 422
++    asyncio.run(check())
++
++
++def test_production_entitlement_grants_disabled_before_database_access(monkeypatch):
++    async def user(): return {"role": "admin", "id": "synthetic"}
++    def no_db(): raise AssertionError("database must not be accessed")
++    t = datetime(2026, 12, 25, tzinfo=timezone.utc)
++    app = FastAPI()
++    app.include_router(premium_router(no_db, user, lambda: t, lambda x: x, None, None, None,
++                                      amount_to_paise, None, None, None))
++    async def check():
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
++            for env, flag in [("production", "1"), ("development", "1"), ("test", "0")]:
++                monkeypatch.setenv("APP_ENV", env)
++                monkeypatch.setenv("CHAND_PREMIUM_TEST_GRANTS", flag)
++                r = await c.put(f"/chand/premium/test-entitlements/{ObjectId()}", json={"status": "active"})
++                assert r.status_code == 404
++    asyncio.run(check())
++
++
++def test_budget_notice_threshold_opt_in_dedup_and_retry_contract():
++    from pymongo.errors import PyMongoError
++    now = datetime(2026, 12, 25, tzinfo=timezone.utc)
++    uid, muted_id = str(ObjectId()), str(ObjectId())
++    family = {"_id": ObjectId(), "status": "active", "revision": 1,
++              "threshold_percent": 80, "budgets": {"2026-12": 10000},
++              "members": [{"id": "one", "user_id": uid, "role": "admin", "sharing_since": now,
++                           "budget_alerts": True}, {"id": "two", "user_id": muted_id, "role": "member",
++                           "sharing_since": None, "budget_alerts": False}]}
++    notices = {}
++    state = {"total": 7999, "fail": True}
++    class Cursor:
++        def __init__(self, rows): self.rows = rows
++        async def to_list(self, count): return self.rows[:count]
++    class Families:
++        async def find_one(self, query, *args, **kwargs): return deepcopy(family)
++        async def update_one(self, query, update, **kwargs):
++            assert query["revision"] == family["revision"]
++            return SimpleNamespace(matched_count=1)
++    class Entitlements:
++        def find(self, query, *args):
++            assert query["status"] == "active" and query["expires_at"]["$gt"] == now
++            assert query["_id"]["$in"] == [uid]
++            return Cursor([{"_id": uid}])
++    class Notifications:
++        def find(self, query, *args): return Cursor([{"_id": k} for k in query["_id"]["$in"] if k in notices])
++        async def update_one(self, query, update, **kwargs):
++            if state["fail"]: raise PyMongoError("synthetic write failure")
++            notices.setdefault(query["_id"], update["$setOnInsert"])
++    db = SimpleNamespace(chand_premium_families=Families(), chand_premium_entitlements=Entitlements(),
++                         notifications=Notifications())
++    async def user(): return {"id": uid, "role": "customer"}
++    async def rate(*args): pass
++    async def summary(user_id, month, since, **kwargs):
++        return {"supported_spending_paise": state["total"], "supported_refunds_paise": 0, "included_orders": 1}
++    async def tx(apply): await apply(None)
++    app = FastAPI()
++    app.include_router(family_router(lambda: db, user, user, lambda: now, lambda x: x, summary, month_bounds, rate, tx))
++    async def check():
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
++            assert (await c.get("/family/reports/2026-12")).status_code == 200 and not notices
++            state["total"] = 8000
++            assert (await c.get("/family/reports/2026-12")).status_code == 503 and not notices
++            state["fail"] = False
++            assert (await c.get("/family/reports/2026-12")).status_code == 200
++            assert (await c.get("/family/reports/2026-12")).status_code == 200
++            assert len(notices) == 1
++            notice = next(iter(notices.values()))
++            assert notice["user_id"] == uid and notice["channel"] == "in_app"
++            assert notice["push_status"] == "not_configured"
++            assert notice["data"] == {"month": "2026-12", "threshold_percent": 80}
++            assert (await c.get("/family/reports/2026-11")).status_code == 200 and len(notices) == 1
++    asyncio.run(check())
+diff --git a/frontend/scripts/test-chand-shopping.cjs b/frontend/scripts/test-chand-shopping.cjs
+index 2e96354..07540ef 100644
+--- a/frontend/scripts/test-chand-shopping.cjs
++++ b/frontend/scripts/test-chand-shopping.cjs
+@@ -68,3 +68,21 @@ const alternatives = alternativeOffers({ ...group[0] }, [
+ assert.deepEqual(alternatives.map(({ product, quantity, difference, unitDifference }) =>
+   [product.id, quantity, difference, unitDifference]), [["Half Pack", 2, -2, null], ["Large Pack", 1, null, -2]]);
+ console.log("PASS fuzzy review candidate, list intent, reference and same-amount/unit price differences");
++
++// Gurmukhi exact pantry terms and quantities must resolve to the same
++// verified catalogue offers as English/Hindi/Hinglish, not invented stock.
++const punjabi = shoppingIntent("ਸਭ ਤੋਂ ਸਸਤੀ ੧ ਕਿਲੋ ਖੰਡ ਅਤੇ ਦੋ ਪੈਕੇਟ ਲੂਣ");
++assert.equal(punjabi.compare, true);
++assert.equal(punjabi.needs.length, 2);
++assert.deepEqual(punjabi.needs[0].size, { amount: 1000, basis: "g" });
++assert.equal(punjabi.needs[1].quantity, 2);
++assert.deepEqual(shoppingIntent("੫੦੦ ਮਿਲੀਲੀਟਰ ਤੇਲ").needs[0].size, { amount: 500, basis: "ml" });
++assert.equal(shoppingIntent("₹ ੫੦੦ ਵਿੱਚ ਚੌਲ").cap, 500);
++for (const phrase of ["1 kg sugar", "एक किलो चीनी", "ek kg cheeni", "ਇੱਕ ਕਿਲੋ ਖੰਡ"]) {
++  const intent = shoppingIntent(phrase);
++  assert.equal(intent.needs[0].size.amount, 1000);
++  assert.equal(catalogOffers([row("verified", 42)], intent)[0].price, 42);
++  assert.equal(catalogOffers([row("empty", 42, { stock: 0 })], intent).length, 0);
++}
++assert.equal(shoppingIntent("ਅਣਜਾਣ ਚੀਜ਼").needs.length, 0);
++console.log("Four-language local pantry quantity/catalogue acceptance passed");
+diff --git a/frontend/src/lib/chand-shopping.ts b/frontend/src/lib/chand-shopping.ts
+index d3c4c29..be2e571 100644
+--- a/frontend/src/lib/chand-shopping.ts
++++ b/frontend/src/lib/chand-shopping.ts
+@@ -2,64 +2,66 @@ import type { Product, ProductVariant } from "@/src/data/catalog";
+ import { amountError, isMeasured, lineAmount } from "@/src/lib/measure";
+ 
+ const pantry = {
+-  sugar: ["sugar", "cheeni", "chini", "चीनी", "शक्कर"],
+-  salt: ["salt", "namak", "नमक"],
+-  flour: ["flour", "atta", "aata", "आटा"],
+-  rice: ["rice", "chawal", "चावल"],
+-  oil: ["oil", "tel", "तेल"],
+-  lentils: ["lentils", "dal", "daal", "दाल"],
++  sugar: ["sugar", "cheeni", "chini", "चीनी", "शक्कर", "ਖੰਡ", "ਚੀਨੀ"],
++  salt: ["salt", "namak", "नमक", "ਲੂਣ", "ਨਮਕ"],
++  flour: ["flour", "atta", "aata", "आटा", "ਆਟਾ"],
++  rice: ["rice", "chawal", "चावल", "ਚੌਲ", "ਚਾਵਲ"],
++  oil: ["oil", "tel", "तेल", "ਤੇਲ"],
++  lentils: ["lentils", "dal", "daal", "दाल", "ਦਾਲ"],
+ } as const;
+ 
++const asciiDigits = (value: string) => value.replace(/[०-९੦-੯]/g, (digit) => String(digit.charCodeAt(0) - (digit.charCodeAt(0) >= 0xA66 ? 0xA66 : 0x966)));
++
+ export const normalizeShopping = (value: string) =>
+-  value.normalize("NFKC").toLowerCase().replace(/[\u200c\u200d]/g, "").replace(/[०-९]/g, (digit) => String(digit.charCodeAt(0) - 0x966))
++  asciiDigits(value.normalize("NFKC").toLowerCase().replace(/[\u200c\u200d]/g, ""))
+     .replace(/[^\p{L}\p{M}\p{N}.]+/gu, " ").trim().replace(/\s+/g, " ");
+ 
+ const contains = (text: string, term: string) => ` ${text} `.includes(` ${term} `);
+-const dimension = /(?:^| )(\d+(?:\.\d+)?)\s*(kilograms?|kg|किलो(?:ग्राम)?|grams?|gm|g|ग्राम|lit(?:er|re)s?|litres?|l|लीटर|ml|मिलीलीटर)(?= |$)/u;
++const dimension = /(?:^| )(\d+(?:\.\d+)?)\s*(kilograms?|kg|किलो(?:ग्राम)?|ਕਿਲੋ(?:ਗ੍ਰਾਮ)?|grams?|gm|g|ग्राम|ਗ੍ਰਾਮ|lit(?:er|re)s?|litres?|l|लीटर|ਲੀਟਰ|ml|मिलीलीटर|ਮਿਲੀਲੀਟਰ)(?= |$)/u;
+ 
+ export function sizeOf(text: string) {
+-  const words = { one: "1", two: "2", three: "3", ek: "1", do: "2", teen: "3", एक: "1", दो: "2", तीन: "3" };
++  const words = { one: "1", two: "2", three: "3", ek: "1", do: "2", teen: "3", एक: "1", दो: "2", तीन: "3", ਇੱਕ: "1", ਇਕ: "1", ਦੋ: "2", ਤਿੰਨ: "3" };
+   const normalized = normalizeShopping(text).split(" ").map((word) => words[word as keyof typeof words] ?? word).join(" ");
+   const parsed = normalized.match(dimension);
+   if (!parsed) return null;
+   const value = Number(parsed[1]);
+   const unit = parsed[2];
+-  const volume = /^(l|liter|litre|ml|लीटर|मिलीलीटर)/u.test(unit);
+-  const large = /^(k|किलो|l(?!m)|लीटर)/u.test(unit);
++  const volume = /^(l|liter|litre|ml|लीटर|मिलीलीटर|ਲੀਟਰ|ਮਿਲੀਲੀਟਰ)/u.test(unit);
++  const large = /^(k|किलो|ਕਿਲੋ|l(?!m)|लीटर|ਲੀਟਰ)/u.test(unit);
+   const amount = value * (large ? 1000 : 1);
+   return Number.isSafeInteger(amount) && amount > 0 ? { amount, basis: volume ? "ml" : "g" } : null;
+ }
+ 
+ export function shoppingIntent(raw: string) {
+   const text = normalizeShopping(raw);
+-  const budgetText = raw.replace(/[०-९]/g, (digit) => String(digit.charCodeAt(0) - 0x966));
++  const budgetText = asciiDigits(raw);
+   const budget = budgetText.match(/(?:₹\s*|\brs\.?\s*|budget\s*(?:of|is)?\s*)([\d,]+(?:\.\d{1,2})?)/iu);
+   const cap = budget ? Number(budget[1].replaceAll(",", "")) : null;
+-  const compare = /\b(?:compare|cheapest|lowest|sasta|sasti|saste)\b|सबसे सस्त|कम कीमत|तुलना/u.test(text);
++  const compare = /\b(?:compare|cheapest|lowest|sasta|sasti|saste)\b|सबसे सस्त|कम कीमत|तुलना|ਸਭ ਤੋਂ ਸਸਤਾ|ਸਭ ਤੋਂ ਸਸਤੀ|ਤੁਲਨਾ/u.test(text);
+   const list = /\b(?:shopping list|saved list|my list|meri list)\b|शॉपिंग लिस्ट|मेरी लिस्ट|पूरी लिस्ट|पहले वाली लिस्ट/u.test(text);
+   const action = /\b(remove|delete|hatao)\b|हटाओ|हटा दो/u.test(text) ? "remove"
+     : /\b(change|update|set|badlo)\b|बदलो|बदल दो|कर दो|kar do/u.test(text) ? "update"
+     : /\b(add|jodo)\b|जोड़ो|जोड़ो|जोड़ दो/u.test(text) ? "add" : null;
+   const showList = list && /\b(show|open|last|previous|dikhao|dikhaiye|saved)\b|दिखाओ|दिखाएँ|पिछली/u.test(text);
+-  const needs = text.split(/\s+(?:and|aur|और|तथा)\s+/u).flatMap((segment) => {
++  const needs = text.split(/\s+(?:and|aur|और|तथा|ਅਤੇ|ਤੇ)\s+/u).flatMap((segment) => {
+     const families = Object.values(pantry);
+     const term = families.find((aliases) => aliases.some((alias) => contains(segment, alias)));
+     const fuzzy = term ? [] : families.filter((aliases) => aliases.some((alias) =>
+       /^[a-z]{5,}$/.test(alias) && segment.split(" ").some((word) => /^[a-z]{5,}$/.test(word) && oneEdit(word, alias))));
+     const aliases = term ?? (fuzzy.length === 1 ? fuzzy[0] : null);
+     if (!aliases) return [];
+-    const numeric = segment.match(/(?:^| )(\d+)\s*(?:packs?|packets?|पैकेट)(?= |$)/u);
+-    const word = segment.match(/(?:^| )(one|two|three|ek|do|teen|एक|दो|तीन)\s*(?:packs?|packets?|पैकेट)(?= |$)/u);
+-    const words = { one: 1, two: 2, three: 3, ek: 1, do: 2, teen: 3, एक: 1, दो: 2, तीन: 3 };
++    const numeric = segment.match(/(?:^| )(\d+)\s*(?:packs?|packets?|पैकेट|ਪੈਕੇਟ)(?= |$)/u);
++    const word = segment.match(/(?:^| )(one|two|three|ek|do|teen|एक|दो|तीन|ਇੱਕ|ਇਕ|ਦੋ|ਤਿੰਨ)\s*(?:packs?|packets?|पैकेट|ਪੈਕੇਟ)(?= |$)/u);
++    const words = { one: 1, two: 2, three: 3, ek: 1, do: 2, teen: 3, एक: 1, दो: 2, तीन: 3, ਇੱਕ: 1, ਇਕ: 1, ਦੋ: 2, ਤਿੰਨ: 3 };
+     const target = action === "update" && /quantity|मात्रा/u.test(segment)
+-      ? segment.match(/(?:^| )(?:से|to|se) (\d+|one|two|three|ek|do|teen|एक|दो|तीन)(?: |$)/u)?.[1] : undefined;
++      ? segment.match(/(?:^| )(?:से|to|se) (\d+|one|two|three|ek|do|teen|एक|दो|तीन|ਇੱਕ|ਇਕ|ਦੋ|ਤਿੰਨ)(?: |$)/u)?.[1] : undefined;
+     return [{ aliases: [...aliases], fuzzy: !term, size: sizeOf(segment),
+       quantity: numeric ? Number(numeric[1]) : word ? words[word[1] as keyof typeof words]
+         : target ? words[target as keyof typeof words] ?? Number(target) : null }];
+   });
+   return { text, cap, compare, list, action, showList, needs,
+     reference: /\b(?:same|previous|wahi|usko|isko)\b|वही|वाला|उसकी|उसे|इसकी/u.test(text),
+-    hasQuantity: Boolean(sizeOf(text) || /\b(?:packets?|packs?)\b|पैकेट/u.test(text)) };
++    hasQuantity: Boolean(sizeOf(text) || /\b(?:packets?|packs?)\b|पैकेट|ਪੈਕੇਟ/u.test(text)) };
+ }
+ 
+ function oneEdit(left: string, right: string) {

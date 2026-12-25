@@ -114,3 +114,7 @@ Family Account remains PARTIALLY IMPLEMENTED. Verified per-refund line attributi
 ## CHAND pending-work Phase 1 — 25 December 2026 IST
 
 Current starting source 7e675085360e9f90f74e65fd4845abde890be055 recovered and audited; no app source change. Original artwork is present; Family and CHAND remain PARTIALLY IMPLEMENTED; production NOT READY. Continue from the audit/recovery in evidence/chand-pending-completion-20261225/PHASE1_AUDIT.md and RECOVERY.md. Old tests are historical. Owner has authorized only safe local fixes, tests and work-branch checkpoints; native, live payment, external provider activation and legal/irreversible actions remain blocked.
+
+## CHAND Phase 2 — safe local safeguards, 25 December 2026 IST
+
+Apply patches/chand-pending-local-safeguards-20261225.patch LAST. Seven scoped files changed; exact patch replay verified. Focused fresh regression 73 passed; deterministic shopping and party planner passed. API fixture uses mocked DB/transactions, not real Mongo. See evidence/chand-pending-completion-20261225/PHASE2_IMPLEMENTATION.md. Family and CHAND partial; production NOT READY. No native/hosted/real payment/legal approval. Continue remaining regression and external acceptance planning.

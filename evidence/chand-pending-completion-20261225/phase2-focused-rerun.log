@@ -1,0 +1,35 @@
+.......................                                                  [100%]
+=============================== warnings summary ===============================
+../../../../opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14
+  /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+../.venv/lib/python3.12/site-packages/starlette/formparsers.py:12
+  /workspace/scratch/7dbe8004d285/.venv/lib/python3.12/site-packages/starlette/formparsers.py:12: PendingDeprecationWarning: Please use `import python_multipart` instead.
+    import multipart
+
+tests/test_chand_pending_safeguards.py::test_qr_report_consent_and_cache_api_with_synthetic_adapter
+tests/test_chand_pending_safeguards.py::test_production_entitlement_grants_disabled_before_database_access
+  /workspace/scratch/7dbe8004d285/recovered/backend/chand_family.py:88: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @router.on_event("startup")
+
+tests/test_chand_pending_safeguards.py::test_qr_report_consent_and_cache_api_with_synthetic_adapter
+tests/test_chand_pending_safeguards.py::test_production_entitlement_grants_disabled_before_database_access
+  /workspace/scratch/7dbe8004d285/recovered/backend/chand_family.py:97: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @router.on_event("shutdown")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+23 passed, 6 warnings in 1.05s
