@@ -1,0 +1,5 @@
+PASS duplicate capture across two stored receipts excluded; both persisted for review
+PASS concurrent independent settled receipts counted once, cancelled receipt excluded, atomic rollback leaves both collections unchanged
+PASS reward-funded receipt included in supported total but unallocated at product level
+PASS full refund current period, duplicate refund cannot contribute credit, totals unchanged
+PASS actual Mongo catalogue EN/HI/Hinglish/PA full words, approved/stock filtering, exact recorded price and no invented answer

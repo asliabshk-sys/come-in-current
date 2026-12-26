@@ -1,0 +1,6 @@
+=========================== short test summary info ============================
+FAILED backend/tests/test_mongo_portability_tool.py::test_index_inventory_includes_both_startup_initializers_exactly_once
+FAILED backend/tests/test_mongo_portability_tool.py::test_spec_and_init_use_complete_85_index_inventory
+FAILED backend/tests/test_mongo_portability_tool.py::test_health_reports_all_85_indexes_and_index_status
+FAILED backend/tests/test_mongo_portability_tool.py::test_index_init_returns_only_after_all_declared_indexes_verify
+4 failed, 651 passed, 37 skipped, 23 warnings in 79.81s (0:01:19)

@@ -1,0 +1,4 @@
+PASS deterministic shopping intent, quantity, stock, SKU grouping, price ties and delivery-independent ranking
+PASS fuzzy review candidate, list intent, reference and same-amount/unit price differences
+Four-language local pantry quantity/catalogue acceptance passed
+PASS invalid/ambiguous quantity and unsafe budget clarification guards

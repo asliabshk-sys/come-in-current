@@ -1,0 +1,5 @@
+PASS exported Web route, text composer, original logo and mascot
+PASS four Web language selectors
+PASS text-only request, synthetic provider-unconfigured response
+PASS Web language persistence after page reload
+Page errors: 0
