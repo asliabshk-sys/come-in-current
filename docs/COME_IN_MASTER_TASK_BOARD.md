@@ -130,3 +130,7 @@ Acceptance plans saved in evidence/chand-pending-completion-20261225/PHASE4_EXTE
 ## CHAND Phase 5 — final local checkpoint, 25 December 2026 IST
 
 Final report: evidence/chand-pending-completion-20261225/FINAL_STATUS.md; recovery order: RECOVERY.md in same evidence directory. Final fresh focused 77 PASS, widened offline 632 PASS/37 SKIP; full earlier attempt 8 collection errors; no actual DB replica-set/browser/native/hosted/real billing PASS. Application patches: chand-pending-local-safeguards-20261225.patch then chand-pending-assistant-regression-20261225.patch, exact replay/hash verified. Phase 4 parent 2495318944cf27ea469ecb4aaee1634390581b51; final checkpoint is this evidence commit on work. CHAND and Family PARTIALLY IMPLEMENTED, production NOT READY. Stop before owner/legal/provider/native/billing/irreversible gates; resume only with a disposable real DB/browser and the explicit acceptance plan.
+
+## CHAND Phase 6A/B — 26 December 2026 IST
+
+Starting remote/local/origin HEAD a2ee0a5a0b4ee34766de050624a6bf19ad434a7f verified. New actual disposable MongoDB 7.0.45 replica set primary, commit/rollback, four live API scenarios PASS; Chromium 158 browser smoke with synthetic API, TypeScript/scoped ESLint/Expo Web build PASS. See evidence/chand-phase6-20261226/PHASE6A_B_ENVIRONMENT_AND_REAL_REGRESSION.md. No app source changes, native, vendor or billing tests. All overall external gates remain open. Continue accounting safeguards and phase 6 tests.

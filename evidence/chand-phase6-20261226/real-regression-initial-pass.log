@@ -1,0 +1,11 @@
+MongoDB ping PASS
+Replica PRIMARY PASS
+Actual committed document + rolled-back document verified PASS
+qr-consent: exit=0
+e-registration/expired/revoked/replayed invites, concurrent membership and list changes, roles, owned chat, consent withdrawal and leave, totals ₹150→₹130→₹100, persisted source records, separately consented category totals, unallocated amounts, refunds, prior month and budget threshold, decoded QR payload, authorized PDF/XLSX, literal spreadsheet labels, and deduplicated in-app notices. Local report 33.53 ms, list write 25.55 ms, example family BSON 4705 bytes, PDF 20196 bytes, XLSX 5239 bytes.
+refund-periods: exit=0
+PASS current/prior audited allocations 2834/5667 paise, offsetting refunds held Unallocated, unchanged totals, authorization and consent withdrawal
+deletion-worker: exit=0
+PASS background crossing without report access, opt-in and deduplication, two revoked sessions, reset revocation, role/password and rollback guards, incoming/outgoing revocation, ownership transfer, family-only closure, fresh personal login and retained financial/audit records
+notice-rollback: exit=0
+PASS injected pre-commit MongoDB failure returns 503, transaction rolls back, retry records one in-app notification
